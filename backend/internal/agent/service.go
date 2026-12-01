@@ -191,7 +191,7 @@ func (s *agentService) createAgent(ctx context.Context, agent *providers.Agent) 
 	if agent == nil {
 		return nil, &ErrorInvalidRequestFormat
 	}
-	if svcErr := s.checkProjectGiven(ctx, agent.ProjectID); svcErr != nil {
+	if svcErr := s.checkProjectGiven(agent.ProjectID); svcErr != nil {
 		return nil, svcErr
 	}
 	normalizeLoginConsent(agent.LoginConsent)
@@ -1418,6 +1418,19 @@ func (s *agentService) updateOwnedAgentCredentials(ctx context.Context, ownerID,
 	if svcErr := s.refuseManaged(ctx, agentID); svcErr != nil {
 		return svcErr
 	}
+	// A credential the type refuses is reported before the sign-in age.
+	if err := s.entityService.ValidateCredentials(ctx, agentID, credentials); err != nil {
+		if mapped := mapEntityError(err); mapped != nil {
+			return mapped
+		}
+		s.logger.Error(ctx, "Failed to validate agent credentials", log.MaskedString("agentID", agentID),
+			log.Error(err))
+		return &tidcommon.InternalServerError
+	}
+	// The owner sets the credentials without their current values, so this needs a recent sign-in.
+	if svcErr := security.RequireRecentAuthentication(ctx, getSelfServiceMaxAge()); svcErr != nil {
+		return svcErr
+	}
 	return s.storeAgentCredentials(ctx, agentID, e, credentials, values, written)
 }
 
@@ -2368,16 +2381,11 @@ func (s *agentService) agentTypeMisplacementError(ctx context.Context, agentType
 	return &tidcommon.InternalServerError
 }
 
-// checkProjectGiven refuses an agent created without a project where projects are served and one is
-// required, and warns about it where one is not required yet.
-func (s *agentService) checkProjectGiven(ctx context.Context, projectID string) *tidcommon.ServiceError {
-	if projectID != "" || s.projectValidator == nil {
-		return nil
-	}
-	if s.projectRequired {
+// checkProjectGiven refuses an agent created without a project where one is required.
+func (s *agentService) checkProjectGiven(projectID string) *tidcommon.ServiceError {
+	if projectID == "" && s.projectRequired {
 		return &ErrorProjectRequired
 	}
-	s.logger.Warn(ctx, "Agent created without a project; a project will be required")
 	return nil
 }
 
@@ -2698,6 +2706,7 @@ func validateAgentKey(certificate *providers.Certificate) *tidcommon.ServiceErro
 var personalAgentGrantTypes = []providers.GrantType{
 	providers.GrantTypeAuthorizationCode,
 	providers.GrantTypeCIBA,
+	providers.GrantTypeDeviceCode,
 	providers.GrantTypeRefreshToken,
 }
 

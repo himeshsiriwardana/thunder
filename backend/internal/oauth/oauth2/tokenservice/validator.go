@@ -189,6 +189,7 @@ func (tv *tokenValidator) ValidateRefreshToken(
 	tokenFamilyID, _ := extractStringClaim(claims, constants.ClaimTokenFamilyID)
 	sessionID, _ := extractStringClaim(claims, constants.ClaimSessionID)
 	ouID, _ := extractStringClaim(claims, constants.ClaimAccessTokenOUID)
+	authTime, _ := extractInt64Claim(claims, constants.ClaimAuthTime)
 
 	// Extract claims request if present
 	var claimsRequest *oauth2model.ClaimsRequest
@@ -242,6 +243,7 @@ func (tv *tokenValidator) ValidateRefreshToken(
 		SessionID:            sessionID,
 		AuthorizationDetails: authorizationDetails,
 		OUID:                 ouID,
+		AuthTime:             authTime,
 	}, nil
 }
 
@@ -300,10 +302,21 @@ func (tv *tokenValidator) ValidateSubjectToken(
 	// Redeeming an auth assertion spends it. Done after every other check, so a token rejected for
 	// any other reason is not spent, and only for a self-issued assertion: an external issuer's jti
 	// is not ours to track, exactly as it contributes nothing to the revocation deny list.
-	if tv.isSelfIssuer(subjectClaims.Iss) && tv.isAuthAssertion(payload) {
+	if !tv.isSelfIssuer(subjectClaims.Iss) {
+		return subjectClaims, nil
+	}
+	if tv.isAuthAssertion(payload) {
+		assertionClaims, _, err := utils.DecodeFlowAssertionClaims(token)
+		if err != nil {
+			return nil, err
+		}
 		if err := tv.consumeAuthAssertion(ctx, payload); err != nil {
 			return nil, err
 		}
+		subjectClaims.AuthTime = assertionClaims.AuthTime.Unix()
+	} else if authTime, err := extractInt64Claim(payload, constants.ClaimAuthTime); err == nil && authTime > 0 {
+		// A token this server issued keeps its auth_time across the exchange (RFC 9068).
+		subjectClaims.AuthTime = authTime
 	}
 
 	return subjectClaims, nil
@@ -656,9 +669,8 @@ func (tv *tokenValidator) resolveIDJAGIssuer(ctx context.Context, issuer string)
 func (tv *tokenValidator) resolveMappedAuthorization(
 	ctx context.Context, idpDTO *providers.IDPDTO, claims map[string]interface{},
 ) (MappedAuthorization, error) {
-	targets := idp.GetRuleAuthorizationTargets(idpDTO, claims)
-
-	directTargets, svcErr := tv.idpService.GetDirectAuthorizationTargets(ctx, idpDTO, claims)
+	resolved, svcErr := idp.ResolveAuthorizationMapping(
+		ctx, idpDTO, claims, tv.idpService.ResolveDirectAuthorizationTargets)
 	if svcErr != nil {
 		if svcErr.Type == tidcommon.ServerErrorType {
 			return MappedAuthorization{}, fmt.Errorf(
@@ -666,9 +678,8 @@ func (tv *tokenValidator) resolveMappedAuthorization(
 		}
 		return MappedAuthorization{}, fmt.Errorf("%s", svcErr.Error.DefaultValue)
 	}
-	targets = append(targets, directTargets...)
 
-	return MappedAuthorization{Targets: targets}, nil
+	return MappedAuthorization{Targets: resolved.Targets}, nil
 }
 
 // tokenExchangeIssuerInfo holds the resolved properties needed to validate an external token.
@@ -966,7 +977,8 @@ func revocationIdentity(claims map[string]interface{}, jti, tokenFamilyID string
 	if subject != "" {
 		criteria = append(criteria, revocation.Criterion{Type: revocation.CriterionTypeSubject, Value: subject})
 	}
-	if clientKey := revocationClientKey(claims, isRefreshToken); clientKey != "" {
+	clientKey := revocationClientKey(claims, isRefreshToken)
+	if clientKey != "" {
 		criteria = append(criteria,
 			revocation.Criterion{Type: revocation.CriterionTypeApplicationKey, Value: clientKey})
 	}
@@ -977,6 +989,8 @@ func revocationIdentity(claims map[string]interface{}, jti, tokenFamilyID string
 		return revocation.RevocationIdentity{}, fmt.Errorf("invalid audience claim: %w", err)
 	}
 	criteria = append(criteria, revocation.ScopeCriteria(subject, audiences, scopes)...)
+	criteria = append(criteria, revocation.OUCriteria(subject, clientKey, revocation.TokenOUID(claims),
+		audiences, scopes)...)
 
 	var establishedAt time.Time
 	if issuedAt, ok := claims[constants.ClaimIat].(float64); ok {

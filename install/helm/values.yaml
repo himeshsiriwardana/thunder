@@ -137,6 +137,11 @@ configuration:
   server:
     port: 8090
     httpOnly: false
+    # Let calls to destinations an administrator configures (identity providers, email and SMS
+    # providers, HTTP request steps and extensions in flows, AuthZEN policy decision points,
+    # authorization details processors and back-channel logout URIs) reach a loopback, link-local
+    # or private address. Leave it off unless those destinations run on internal networks.
+    allowPrivateAddresses: false
     # Logical deployment identifier. Every record is scoped to it, so give each
     # deployment sharing a database its own value. Defaults to "default-deployment".
     identifier: ""
@@ -509,9 +514,6 @@ configuration:
     logout:
       backchannel:
         enabled: true
-        # Reject back-channel logout URIs naming localhost or a private IP address, and refuse a
-        # hostname that resolves to one. Set to false when relying parties run on internal networks.
-        rejectPrivateAddresses: true
     # Validation policy for private_key_jwt client assertions, in seconds.
     clientAssertion:
       maxLifetime: 300
@@ -591,6 +593,19 @@ configuration:
     # Storage mode for flows: "mutable", "declarative", or "composite".
     # Leave empty to inherit the global declarativeResources.enabled setting.
     store: ""
+
+  # Session configuration. Set tracking.enabled to false to record no session for a login through a flow
+  # without a Session node; a flow with a Session node still records its SSO session. The SSO session
+  # timeouts are runtime settings in the session server-config section; activityRefreshIntervalSeconds is
+  # the shortest time between two writes of a session's activity, which an idle timeout must exceed, and
+  # maxIdleTimeoutSeconds and maxAbsoluteTimeoutSeconds are the longest timeouts the section may set (30
+  # and 365 days).
+  session:
+    tracking:
+      enabled: true
+    activityRefreshIntervalSeconds: 60
+    maxIdleTimeoutSeconds: 2592000
+    maxAbsoluteTimeoutSeconds: 31536000
 
   # Direct API authentication endpoints (/auth/**, /register/passkey/**). Set enabled to false to
   # remove them from the server. AuthZEN access endpoints are not affected.
@@ -744,6 +759,12 @@ configuration:
   # organization_unit, identity_provider, application, server_config, resource,
   # authorization_detail_type, http_connection, notification_template.
   stores: {}
+
+  # A self-service change that proves no current credential (setting a credential the user does not hold yet,
+  # changing an email or mobile attribute, or setting a personal agent's credentials) needs a sign-in within
+  # this many seconds. Unset uses the server default (180); 0 turns the check off.
+  # userSelfService:
+  #   maxAuthenticationAgeSeconds: 180
 
   # Notification template content-length limits (in characters). Unset keys use the server defaults
   # (subject 1000, email body 50000, SMS body 4096). A negative value fails startup.

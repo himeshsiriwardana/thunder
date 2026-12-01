@@ -89,6 +89,7 @@ func (h *FlowConfigHandler) Validate(ctx context.Context, incoming, _, _ any) er
 		{cfg.AdminInitiatedFlow, providers.FlowTypeAdminInitiated, "adminInitiatedFlow"},
 		{cfg.AgentOnboardingFlow, providers.FlowTypeAdministration, "agentOnboardingFlow"},
 		{cfg.AdminAttributeVerificationFlow, providers.FlowTypeAdminInitiated, "adminAttributeVerificationFlow"},
+		{cfg.AdminUserCredentialResetFlow, providers.FlowTypeAdminInitiated, "adminUserCredentialResetFlow"},
 		{cfg.UserUnlockFlow, providers.FlowTypeAdministration, "userUnlockFlow"},
 		{cfg.UserSuspendFlow, providers.FlowTypeAdministration, "userSuspendFlow"},
 		{cfg.UserUnsuspendFlow, providers.FlowTypeAdministration, "userUnsuspendFlow"},
@@ -151,6 +152,8 @@ func (h *FlowConfigHandler) Merge(readOnly, writable any) any {
 		AgentOnboardingFlow: mergeFlowTypeConfig(ro.AgentOnboardingFlow, wr.AgentOnboardingFlow),
 		AdminAttributeVerificationFlow: mergeFlowTypeConfig(
 			ro.AdminAttributeVerificationFlow, wr.AdminAttributeVerificationFlow),
+		AdminUserCredentialResetFlow: mergeFlowTypeConfig(
+			ro.AdminUserCredentialResetFlow, wr.AdminUserCredentialResetFlow),
 
 		UserUnlockFlow:         mergeFlowTypeConfig(ro.UserUnlockFlow, wr.UserUnlockFlow),
 		UserSuspendFlow:        mergeFlowTypeConfig(ro.UserSuspendFlow, wr.UserSuspendFlow),
@@ -162,6 +165,16 @@ func (h *FlowConfigHandler) Merge(readOnly, writable any) any {
 		ApplicationUnsuspendFlow: mergeFlowTypeConfig(ro.ApplicationUnsuspendFlow,
 			wr.ApplicationUnsuspendFlow),
 	}
+}
+
+// Default returns nil: an unset flow type falls back to its built-in default when it is read.
+func (h *FlowConfigHandler) Default() any {
+	return nil
+}
+
+// IsReadOnly returns false: a declarative document is the baseline a write overrides.
+func (h *FlowConfigHandler) IsReadOnly(_ any) bool {
+	return false
 }
 
 // mergeFlowTypeConfig overlays the writable (db) layer onto the read-only (declarative) layer

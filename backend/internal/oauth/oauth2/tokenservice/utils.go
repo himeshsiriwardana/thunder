@@ -89,6 +89,17 @@ func ResolveTokenConfig(
 	return tokenConfig
 }
 
+// ResolveUserAttributesCacheTTL keeps the attributes available through redemption and the life of
+// the longest-lived token that can use them. The grant supplies its own redemption window in seconds.
+func ResolveUserAttributesCacheTTL(cfg oauthconfig.Config, app *providers.OAuthClient, redemptionWindow int64) int64 {
+	accessValidity := app.UserAccessTokenConfig().ValidityPeriodOrZero()
+	validity := ResolveTokenConfig(cfg, app, TokenTypeAccess, accessValidity).ValidityPeriod
+	if app.IsAllowedGrantType(providers.GrantTypeRefreshToken) {
+		validity = max(validity, ResolveTokenConfig(cfg, app, TokenTypeRefresh, 0).ValidityPeriod)
+	}
+	return validity + redemptionWindow + constants.AttributeCacheTTLBufferSeconds
+}
+
 // extractStringClaim safely extracts a non-empty string claim from a claims map.
 func extractStringClaim(claims map[string]interface{}, key string) (string, error) {
 	value, ok := claims[key]
@@ -424,6 +435,7 @@ func ReservedAccessTokenClaimNames() map[string]bool {
 	reserved[constants.ClaimClaimsLocales] = true
 	reserved[constants.ClaimSubType] = true
 	reserved[constants.ClaimIDP] = true
+	reserved[constants.ClaimAuthTime] = true
 	reserved[constants.ClaimTokenFamilyID] = true
 	reserved[constants.ClaimSessionID] = true
 	reserved[constants.ClaimAuthorizationDetails] = true
@@ -927,7 +939,7 @@ func ApplyMappedAuthorization(
 			ErrorDescription: "Failed to generate token",
 		}
 	}
-	groupIDs, err := expandMappedGroupAncestors(ctx, actorProvider, groupIDs)
+	groupIDs, err := ExpandMappedGroupAncestors(ctx, actorProvider, groupIDs)
 	if err != nil {
 		logger.Error(ctx, "Failed to resolve ancestors of a mapped group", log.Error(err))
 		return nil, &model.ErrorResponse{
@@ -959,9 +971,9 @@ func ApplyMappedAuthorization(
 	return append(granted, FilterAuthorizedScopes(pending, authzResp.Evaluations)...), nil
 }
 
-// expandMappedGroupAncestors adds each mapped group's ancestor groups. Fails closed, like
+// ExpandMappedGroupAncestors adds each mapped group's ancestor groups. Fails closed, like
 // resolveMappedAuthorization above.
-func expandMappedGroupAncestors(
+func ExpandMappedGroupAncestors(
 	ctx context.Context, actorProvider providers.ActorProvider, groupIDs []string,
 ) ([]string, error) {
 	if actorProvider == nil || len(groupIDs) == 0 {
@@ -978,4 +990,26 @@ func expandMappedGroupAncestors(
 		expanded = systemutils.MergeUniqueStrings(expanded, ancestors)
 	}
 	return expanded, nil
+}
+
+// ResolveBinding decides every grant's binding, from the login's assertion or the presented token. A login
+// without a token family gets a new one, keeping any session id, so its grant can still be revoked on its own.
+func ResolveBinding(grantType providers.GrantType, from SessionBinding) (SessionBinding, error) {
+	switch grantType {
+	case providers.GrantTypeAuthorizationCode, providers.GrantTypeCIBA, providers.GrantTypeDeviceCode:
+		if from.TokenFamilyID != "" {
+			return from, nil
+		}
+		id, err := systemutils.GenerateUUIDv7()
+		if err != nil {
+			return SessionBinding{}, fmt.Errorf("failed to generate token family id: %w", err)
+		}
+		return SessionBinding{SessionID: from.SessionID, TokenFamilyID: id}, nil
+	case providers.GrantTypeRefreshToken, providers.GrantTypeTokenExchange:
+		return from, nil
+	case providers.GrantTypeClientCredentials, providers.GrantTypeJWTBearer:
+		return SessionBinding{}, nil
+	default:
+		return SessionBinding{}, fmt.Errorf("no binding rule for grant type %q", grantType)
+	}
 }

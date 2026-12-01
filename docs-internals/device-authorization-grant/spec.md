@@ -1,7 +1,7 @@
 # OAuth 2.0 Device Authorization Grant Specification
 
 - **Status:** Final
-- **Version:** 1.2
+- **Version:** 1.4
 - **Related documents:**
   - [Feature issue #5156](https://github.com/thunder-id/thunderid/issues/5156)
   - [RFC 8628](https://www.rfc-editor.org/info/rfc8628/)
@@ -92,7 +92,7 @@ The browser and device have separate roles. The browser submits `user_code` and 
 
 ### Data model
 
-Flow definitions use the existing flow storage model. `DEVICE_GRANT` is added as a supported flow type. The inbound-client record stores the assigned Device Grant flow ID in `DEVICE_GRANT_FLOW_ID` for applications and agents. Applications expose the assignment through their configuration API; agents expose `deviceGrantFlowId` through the Agent API and declarative configuration. When Device Authorization Grant is enabled, an application or delegated agent must have a valid Device Grant flow assigned. That flow must call the requesting client's configured Authentication flow. Device Authorization Grant is available to agents only in delegated mode.
+Flow definitions use the existing flow storage model. `DEVICE_GRANT` is added as a supported flow type. The inbound-client record stores the assigned Device Grant flow ID in `DEVICE_GRANT_FLOW_ID` for applications and agents. Applications expose the assignment through their configuration API; agents expose `deviceGrantFlowId` through the Agent API and declarative configuration. When Device Authorization Grant is enabled, an application or delegated agent must have a valid Device Grant flow assigned. That flow must call the requesting client's configured Authentication flow. Device Authorization Grant is available to agents only in delegated mode or to a personal agent, which acts only for its owner.
 
 Device authorization requests are stored in the runtime store rather than in a dedicated configuration-database table. The request record binds the requesting client ID to its OAuth `client_id` and stores the SHA-256 hash of the `device_code`, requested and authorized scopes and permissions, resources, expiry, polling state, lifecycle state, and approval details. On approval it also keeps the approving user's entity ID and, when `device_sso` was authorized, the SSO sessions the callback posted. The assigned flow ID remains on the inbound-client record, not in the request. The plaintext `user_code` is excluded from the serialized record. The runtime store keeps separate indexes for the request ID and normalized user code; each index points to the request key derived from the device-code hash. The user-code index key is an unkeyed SHA-256 hash of the user code after removing hyphens and whitespace and converting it to uppercase. The request ID itself is not hashed.
 
@@ -100,7 +100,7 @@ Device authorization requests are stored in the runtime store rather than in a d
 
 #### Device authorization request
 
-`POST /oauth2/device-authorize` accepts an `application/x-www-form-urlencoded` request. A public client supplies `client_id`; a confidential client authenticates using its configured token-endpoint authentication method. The requesting application or delegated agent must allow the Device Authorization Grant and have a Device Grant flow assigned. Application and agent configuration validation reject saving the grant enabled without a valid flow assignment. For agents, the grant is available only in delegated mode. If an inconsistent stored client has the grant enabled but no flow assigned, the endpoint returns `server_error` with HTTP 500 and no codes. ThunderID validates requested scopes and the optional resource indicator against the client and configured resource servers.
+`POST /oauth2/device-authorize` accepts an `application/x-www-form-urlencoded` request. A public client supplies `client_id`; a confidential client authenticates using its configured token-endpoint authentication method. The requesting application or delegated agent must allow the Device Authorization Grant and have a Device Grant flow assigned. Application and agent configuration validation reject saving the grant enabled without a valid flow assignment. For agents, the grant is available only in delegated mode or to a personal agent. If an inconsistent stored client has the grant enabled but no flow assigned, the endpoint returns `server_error` with HTTP 500 and no codes. ThunderID validates requested scopes and the optional resource indicator against the client and configured resource servers.
 
 ThunderID creates a request ID and generates an opaque `device_code` and a human-enterable `user_code`. The `device_code` is stored by its SHA-256 hash. The plaintext `user_code` is excluded from the serialized request; ThunderID removes hyphens and whitespace and converts it to uppercase, then computes an unkeyed SHA-256 hash for the lookup index. The initial request state is `PENDING`. The endpoint does not start a browser flow. If request creation fails, the endpoint does not return usable codes.
 
@@ -149,6 +149,10 @@ The device sends `grant_type=urn:ietf:params:oauth:grant-type:device_code` and t
 
 An ID token is returned when `openid` is authorized. A refresh token is returned when the client allows the `refresh_token`. A `device_secret` is returned when `device_sso` is authorized and the approval kept at least one SSO session: it carries those sessions for the approving user, as the authorization code grant's does, and the client exchanges it for tokens of a client that signs in on the same flow with no browser. Native SSO draft 07 defines the `device_secret` for the authorization code and refresh token grants only (section 3.3), so returning one from this grant is a ThunderID extension. The client must stop polling after tokens or a terminal OAuth error. A `slow_down` response requires increasing the polling interval by five seconds.
 
+The called Authentication flow caches the user attributes required by the application's token configuration and granted scopes. The approval carries the cache ID to token issuance. If the flow prompts the user to choose an eligible organization unit, the configured `ouId` claim identifies that unit.
+
+The sign-in follows the called Authentication flow's organization unit boundary. A device authorization request cannot name an organization unit, so an application that is not shared signs in to its own unit, and a shared application's Authentication flow must decide the unit, for example with a Resolve OU node, or its assertion is refused with `FET-1124`. Reusing an SSO session is checked against the same boundary: the session is reused only while its user may sign in to the unit the sign-in decided, or, when none is decided, to the unit the user last signed in to with that session.
+
 Only one concurrent token exchange can consume an approved request. The `PENDING` to `REDEEMING`, `REDEEMING` to `APPROVED`, and `APPROVED` to `CONSUMED` transitions use atomic state comparisons; the first two and consumption also require the request expiry to remain in the future. If request storage expires, the request cannot be claimed, approved, or consumed.
 
 ### UI
@@ -169,6 +173,7 @@ The page does not look up code status before submission and does not use a Devic
 - **Deployment-level — OAuth grant enablement:** `oauth.allowed_grant_types` must contain `urn:ietf:params:oauth:grant-type:device_code` to enable Device Grant. The server rejects device authorization requests when the grant is disabled.
 - **Application-level — Grant and flow assignment:** The application's OAuth `grantTypes` must include the Device Authorization Grant's registered type, `urn:ietf:params:oauth:grant-type:device_code`. Enabling it automatically selects the bootstrapped Device Grant flow in the Console, and the selected flow ID is saved with the application. Its `CALL` target must match the application's configured Authentication flow.
 - **Agent-level — Delegated grant and flow assignment:** The agent must be in delegated mode, its OAuth grant types must include `urn:ietf:params:oauth:grant-type:device_code`, and it must have a valid `deviceGrantFlowId` assigned. The assigned flow's `CALL` target must match the agent's configured Authentication flow.
+- **Agent-level — Personal agent:** A personal agent may hold `urn:ietf:params:oauth:grant-type:device_code` alongside the authorization code, CIBA, and refresh token grants. Like a delegated agent, it must have a valid `deviceGrantFlowId` whose `CALL` target matches its Authentication flow.
 
 ## Requirements
 
@@ -185,6 +190,7 @@ The page does not look up code status before submission and does not use a Devic
 - **AC1.5:** Given Device Authorization Grant is enabled for an application or delegated agent, when its configuration is saved, then it has an assigned Device Grant flow that calls its configured Authentication flow.
 - **AC1.6:** Given ThunderID creates a device authorization response, then `verification_uri` points to the Gate device page with the requesting application's ID, and `verification_uri_complete` appends the user code.
 - **AC1.7:** Given an application or delegated agent has Device Authorization Grant enabled but no Device Grant flow due to inconsistent stored configuration, when it submits a device authorization request, then ThunderID returns `server_error` with HTTP 500 and no usable codes. Normal application and agent configuration validation prevents saving this state.
+- **AC1.8:** Given a personal agent with the device code grant, when it is saved without a Device Grant flow, through the Agent API or by its owner through `PUT /users/me/agents/{id}`, then the save is refused with `AGT-1065`.
 
 ### R2. Verify and authorize in the browser
 
@@ -201,6 +207,8 @@ The page does not look up code status before submission and does not use a Devic
 - **AC2.7:** Given a Device Grant flow has claimed a request, when Gate submits its terminal assertion to the callback, then the callback `authId`, assertion `authorization_request_id`, and stored request ID must match, and the request ID remains distinct from the flow `executionId`.
 - **AC2.8:** Given an application or delegated agent has configured its Authentication flow, when the Device Grant flow calls it, then authentication and any consent behavior follow that flow without a separate Device Grant consent requirement.
 - **AC2.9:** Given a request is in `REDEEMING`, when the callback handles a valid signed success, user-denial, or other failure result for that request, then it records the corresponding `APPROVED`, `DENIED`, or `FAILED` outcome.
+- **AC2.10:** Given the Device Grant flow calls the Authentication flow, when the user signs in, then the sign-in is bounded as an Authentication flow sign-in: an application that is not shared signs in to its own organization unit, a shared application's sign-in that decides no organization unit is refused at its assertion with `FET-1124`, and an SSO session is reused only while its user may sign in to the organization unit the sign-in follows.
+- **AC2.11:** Given a personal agent's Device Grant flow calls its Authentication flow, when a user other than the agent's owner signs in, then the sign-in is asked for again and no assertion is issued; when the owner signs in and completes any consent the flow asks for, the tokens carry the owner as `sub` and the agent as `act`.
 
 ### R3. Poll and issue tokens once
 
@@ -215,6 +223,7 @@ The page does not look up code status before submission and does not use a Devic
 - **AC3.5:** Given two token exchanges race for the same approved request, when ThunderID consumes it, then only one exchange succeeds in consuming the request and receiving tokens.
 - **AC3.6:** Given `device_sso` is authorized and the approval kept at least one of the SSO sessions the callback posted, when the client polls successfully, then the token response includes a `device_secret` carrying the kept sessions for the approving user's entity ID.
 - **AC3.7:** Given `device_sso` is not authorized, or the approval kept no session because none was posted or every posted entry was left out, when the client polls successfully, then the token response has no `device_secret`.
+- **AC3.8:** Given a request is approved, when its client polls successfully, then the access token carries the user attributes configured for it and the ID token the configured attributes the granted scopes release, both limited to the attributes the user approved when the flow includes consent, and a configured `ouId` claim names the organization unit the sign-in decided.
 
 ### R4. Expiry and request integrity
 
@@ -243,3 +252,5 @@ The page does not look up code status before submission and does not use a Devic
 | 1.0 | 2026-10-09 | Initial specification. |
 | 1.1 | 2026-11-05 | Added delegated-agent support. |
 | 1.2 | 2026-11-16 | The Device Code token response returns a device secret for `device_sso`, from the SSO sessions the approval kept. |
+| 1.3 | 2026-11-23 | Device tokens carry configured user attributes and the organization unit chosen during sign-in, and the device sign-in follows the Authentication flow's organization unit boundary ([#6991](https://github.com/thunder-id/thunderid/issues/6991)). |
+| 1.4 | 2026-11-27 | Personal agents can use the Device Authorization Grant with an assigned Device Grant flow that calls their login flow ([#7112](https://github.com/thunder-id/thunderid/issues/7112)); added AC1.8 and AC2.11. |

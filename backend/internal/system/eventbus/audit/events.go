@@ -34,6 +34,9 @@ const (
 	// EventUserCredentialUpdate names an attempt to set credentials of a user. It never carries a
 	// credential or its type.
 	EventUserCredentialUpdate = "user.credential.update" //nolint:gosec // an event name, not a credential
+	// EventUserCredentialInvalidate names an attempt to invalidate a credential of a user. It carries the
+	// credential's type, never a value.
+	EventUserCredentialInvalidate = "user.credential.invalidate" //nolint:gosec // an event name, not a credential
 	// EventUserSharingPolicyCreate names an attempt to create a sharing policy of a user.
 	EventUserSharingPolicyCreate = "user.sharing_policy.create"
 	// EventUserSharingPolicyUpdate names an attempt to change a sharing policy of a user.
@@ -138,6 +141,12 @@ const (
 	// EventResourceServerActionDelete names an attempt to delete an action of a resource server or of one of
 	// its resources.
 	EventResourceServerActionDelete = "resource_server.action.delete"
+	// EventResourceServerSharingPolicyCreate names an attempt to create a sharing policy of a resource server.
+	EventResourceServerSharingPolicyCreate = "resource_server.sharing_policy.create"
+	// EventResourceServerSharingPolicyUpdate names an attempt to change a sharing policy of a resource server.
+	EventResourceServerSharingPolicyUpdate = "resource_server.sharing_policy.update"
+	// EventResourceServerSharingPolicyDelete names an attempt to delete a sharing policy of a resource server.
+	EventResourceServerSharingPolicyDelete = "resource_server.sharing_policy.delete"
 	// EventConfigurationImport names an attempt to import configuration, as one event for the whole
 	// request; each resource it writes is recorded by its own service.
 	EventConfigurationImport = "configuration.import"
@@ -274,6 +283,9 @@ const (
 	TargetTypeConnectionSharingPolicy = "connection_sharing_policy"
 	// TargetTypeResourceServer is the target type of an event about a resource server.
 	TargetTypeResourceServer = "resource_server"
+	// TargetTypeResourceServerSharingPolicy is the target type of an event about a sharing policy of a
+	// resource server.
+	TargetTypeResourceServerSharingPolicy = "resource_server_sharing_policy"
 	// TargetTypeResource is the target type of an event about a resource of a resource server.
 	TargetTypeResource = "resource"
 	// TargetTypeAction is the target type of an event about an action of a resource server or of one of its
@@ -328,6 +340,9 @@ var principalTargetTypes = map[string]string{
 // DetailGrantType is the detail key of the grant type a token was requested with.
 const DetailGrantType = "grant_type"
 
+// DetailCredentialType is the detail key of the type of the credential an event acted on, such as password.
+const DetailCredentialType = "credential_type" //nolint:gosec // a detail key, not a credential
+
 // DetailDryRun records whether an import only predicted its outcome, as "true" or "false".
 const DetailDryRun = "dry_run"
 
@@ -358,8 +373,9 @@ var auditedEvents = map[string][]string{
 	EventUserUpdate: nil,
 	EventUserDelete: nil,
 
-	EventUserCredentialEnroll: nil,
-	EventUserCredentialUpdate: nil,
+	EventUserCredentialEnroll:     nil,
+	EventUserCredentialUpdate:     nil,
+	EventUserCredentialInvalidate: {DetailCredentialType},
 
 	EventUserSharingPolicyCreate: nil,
 	EventUserSharingPolicyUpdate: nil,
@@ -416,6 +432,10 @@ var auditedEvents = map[string][]string{
 	EventResourceServerActionCreate:   nil,
 	EventResourceServerActionUpdate:   nil,
 	EventResourceServerActionDelete:   nil,
+
+	EventResourceServerSharingPolicyCreate: nil,
+	EventResourceServerSharingPolicyUpdate: nil,
+	EventResourceServerSharingPolicyDelete: nil,
 
 	EventConfigurationImport: {DetailDryRun},
 	EventConfigurationDelete: nil,

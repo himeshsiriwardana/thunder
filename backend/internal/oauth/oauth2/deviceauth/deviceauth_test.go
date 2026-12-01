@@ -90,6 +90,8 @@ func (s *DeviceAuthTestSuite) TestCreateGeneratesCodesAndPersistsRequest() {
 	s.Require().Equal(hashDeviceCode(result.DeviceCode), record.DeviceCodeHash)
 	s.Require().Equal("openid profile", record.StandardScopes)
 	s.Require().Equal("name", record.RequiredOptionalAttributes)
+	wantTTL := cfg.JWT.ValidityPeriod + result.ExpiresIn + oauth2const.AttributeCacheTTLBufferSeconds
+	s.Equal(wantTTL, record.UserAttributesCacheTTLSeconds)
 	s.Require().Empty(record.RequestedPermissions)
 	s.Require().Empty(record.Resources)
 	s.Require().Equal(DeviceStatePending, record.State)
@@ -165,7 +167,7 @@ func (s *DeviceAuthTestSuite) TestVerifyUserCodeUsesStoredApplication() {
 		DeviceCodeHash: hashDeviceCode("device-code"), UserCode: "BCDF-GHJK",
 		State: DeviceStatePending, ExpiryTime: time.Now().Add(2 * time.Minute),
 		RequestedPermissions: "booking:read", Resources: []string{"https://api.example.com"},
-		RequiredOptionalAttributes: "email",
+		RequiredOptionalAttributes: "email", UserAttributesCacheTTLSeconds: 4200,
 	}
 	s.Require().NoError(store.Add(context.Background(), record))
 	verifier := NewUserCodeVerifier(runtimeStore)
@@ -177,6 +179,7 @@ func (s *DeviceAuthTestSuite) TestVerifyUserCodeUsesStoredApplication() {
 	s.Require().Equal("booking:read", result.RequestedPermissions)
 	s.Require().Equal("https://api.example.com", result.ResourceServerIdentifier)
 	s.Require().Equal("email", result.RequiredOptionalAttributes)
+	s.Equal(int64(4200), result.UserAttributesCacheTTLSeconds)
 	stored, err := store.GetByRequestID(context.Background(), record.RequestID)
 	s.Require().NoError(err)
 	s.Require().Equal(DeviceStateRedeeming, stored.State)
@@ -207,7 +210,7 @@ func (s *DeviceAuthTestSuite) TestCreateStoresRequestedProfileAttributes() {
 	store := newTestDeviceAuthStore(inmemory.Initialize("test-deployment"))
 	client := &providers.OAuthClient{ID: "application-1", ClientID: "device-client",
 		GrantTypes:  []providers.GrantType{providers.GrantTypeDeviceCode},
-		ScopeClaims: map[string][]string{"email": {"email"}, "profile": {"name"}},
+		ScopeClaims: map[string][]string{"profile": {"name"}},
 		Token: &providers.OAuthTokenConfig{IDToken: &providers.IDTokenConfig{
 			UserAttributes: []string{"email", "name"}}}}
 	service := newDeviceAuthServiceForApplication(s.T(), store, nil, testhelpers.OAuthConfig(), client.ID)
@@ -276,8 +279,9 @@ func (s *DeviceAuthTestSuite) TestHandleCallbackApprovesRedeemingRequest() {
 	assertion := buildDeviceAssertion(s.T(), map[string]interface{}{
 		"sub": "user-1", "aci": "cache-1", "completed_auth_class": "urn:acr:pwd",
 		"authorization_request_id": "request-1", "authorized_permissions": "booking:read",
-		oauth2const.ClaimSessionID: "session-1",
-		"iat":                      float64(time.Now().Unix()),
+		oauth2const.ClaimSessionID:     "session-1",
+		oauth2const.ClaimTokenFamilyID: "family-1",
+		"iat":                          float64(time.Now().Unix()),
 	})
 	jwtService := jwtmock.NewJWTServiceInterfaceMock(s.T())
 	jwtService.EXPECT().VerifyJWT(mock.Anything, assertion, "application-1", "").Return(nil)
@@ -292,6 +296,7 @@ func (s *DeviceAuthTestSuite) TestHandleCallbackApprovesRedeemingRequest() {
 	s.Require().Equal("cache-1", stored.AttributeCacheID)
 	s.Require().Equal("urn:acr:pwd", stored.CompletedACR)
 	s.Require().Equal("session-1", stored.SessionID)
+	s.Require().Equal("family-1", stored.TokenFamilyID)
 }
 
 func (s *DeviceAuthTestSuite) TestHandleCallbackKeepsPostedSessionsForDeviceSSO() {
@@ -347,6 +352,8 @@ func (s *DeviceAuthTestSuite) TestHandleCallbackApprovesWithoutConsentClaims() {
 	stored, getErr := store.GetByRequestID(context.Background(), "request-1")
 	s.Require().NoError(getErr)
 	s.Require().Equal(DeviceStateApproved, stored.State)
+	s.Empty(stored.SessionID)
+	s.NotEmpty(stored.TokenFamilyID, "a login without a session still gets a token family")
 }
 
 func (s *DeviceAuthTestSuite) TestHandleCallbackDeniesRedeemingRequest() {

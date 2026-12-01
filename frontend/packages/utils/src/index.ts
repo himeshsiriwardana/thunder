@@ -26,6 +26,7 @@ export {default as formatRelativeTime} from './date/formatRelativeTime';
 
 // Error Utilities
 export {default as getErrorMessage} from './error/getErrorMessage';
+export {default as isForbidden} from './error/isForbidden';
 
 // Template Pattern Utilities
 export {default as isI18nTemplatePattern, I18N_PATTERN, I18N_KEY_PATTERN} from './template/isI18nTemplatePattern';
@@ -58,6 +59,7 @@ export {default as orderAttributes} from './schema/orderAttributes';
 // Administration Flows
 export {
   ADMINISTRATION_FLOW_TYPE,
+  ADMIN_INITIATED_FLOW_TYPE,
   AdministrationFlowConfigKey,
   AdministrationFlowData,
   AdministrationFlowInput,
@@ -67,9 +69,11 @@ export {
   executeAdministrationFlow,
   findAdministrationFlowId,
   resolveAdministrationFlowHandle,
+  resolveAdministrationFlowHandles,
   resolveAdministrationFlowId,
   resolveAdministrationFlows,
   runAdministrationFlow,
+  startAdminInitiatedFlow,
 } from './flow/administrationFlow';
 export type {
   AdministrationFlowConfig,

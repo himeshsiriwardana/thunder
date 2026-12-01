@@ -46,6 +46,7 @@ type VerifiedAttribute struct {
 type Application struct {
 	ID                        string                   `json:"id,omitempty"`
 	OUID                      string                   `json:"ouId,omitempty"`
+	ProjectID                 string                   `json:"projectId,omitempty"`
 	Name                      string                   `json:"name"`
 	Description               string                   `json:"description"`
 	Type                      string                   `json:"type,omitempty"`
@@ -206,6 +207,13 @@ type AttributeConfiguration struct {
 	UserTypeAttributeMappings []UserTypeAttributeMapping `json:"userTypeAttributeMappings,omitempty"`
 	AccountLinking            *AccountLinking            `json:"accountLinking,omitempty"`
 	AuthorizationMapping      *AuthorizationMapping      `json:"authorizationMapping,omitempty"`
+	Sync                      *SyncConfiguration         `json:"sync,omitempty"`
+}
+
+// SyncConfiguration holds a connection's attribute and groups and roles sync modes.
+type SyncConfiguration struct {
+	Attributes     string `json:"attributes,omitempty"`
+	GroupsAndRoles string `json:"groupsAndRoles,omitempty"`
 }
 
 // IDP represents an identity provider in the system
@@ -341,6 +349,8 @@ type IntrospectionResult struct {
 	Sub    string                 `json:"sub"`
 	Idp    string                 `json:"idp"`
 	Act    map[string]interface{} `json:"act"`
+	// AuthTime is the token's auth_time, zero when it has none.
+	AuthTime int64 `json:"auth_time"`
 }
 
 // AccessStatus is the effective access status a management read of a user, an agent or an
@@ -484,6 +494,7 @@ type Flow struct {
 	Interceptors interface{} `json:"interceptors,omitempty"`
 	Nodes        interface{} `json:"nodes"`
 	OUID         string      `json:"ouId,omitempty"`
+	ProjectID    string      `json:"projectId,omitempty"`
 }
 
 // NotificationSender represents a notification sender in the system
@@ -549,6 +560,7 @@ func ExternalAgentOwner(id, idType string) *AgentOwner {
 type Agent struct {
 	ID          string      `json:"id,omitempty"`
 	OUID        string      `json:"ouId,omitempty"`
+	ProjectID   string      `json:"projectId,omitempty"`
 	OUHandle    string      `json:"ouHandle,omitempty"`
 	Type        string      `json:"type,omitempty"`
 	Description string      `json:"description,omitempty"`

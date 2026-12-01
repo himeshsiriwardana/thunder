@@ -15,6 +15,7 @@ import (
 
 	authnprovidercm "github.com/thunder-id/thunderid/internal/authnprovider/common"
 	"github.com/thunder-id/thunderid/internal/authnprovider/defaultprovider"
+	"github.com/thunder-id/thunderid/internal/authnprovider/federatedsync"
 	"github.com/thunder-id/thunderid/internal/system/eventbus"
 	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
 	"github.com/thunder-id/thunderid/internal/system/log"
@@ -31,13 +32,14 @@ type authnProviderManager struct {
 	logger                *log.Logger
 	credToProviderMapping map[string]string
 	bus                   eventbus.EventBusInterface
+	federatedSync         federatedsync.FederatedSyncServiceInterface
 }
 
 // newAuthnProviderManager creates a new authnProviderManager from the default provider
 // and the optional custom providers.
 func newAuthnProviderManager(defaultProvider providers.AuthnProviderInterface,
-	customProviders map[string]providers.CustomAuthnProvider, bus eventbus.EventBusInterface) (
-	providers.AuthnProviderManager, error) {
+	customProviders map[string]providers.CustomAuthnProvider, bus eventbus.EventBusInterface,
+	federatedSync federatedsync.FederatedSyncServiceInterface) (providers.AuthnProviderManager, error) {
 	if defaultProvider == nil {
 		return nil, fmt.Errorf("authn provider manager: default provider must not be nil")
 	}
@@ -66,6 +68,7 @@ func newAuthnProviderManager(defaultProvider providers.AuthnProviderInterface,
 		logger:                logger,
 		credToProviderMapping: credMap,
 		bus:                   bus,
+		federatedSync:         federatedSync,
 	}, nil
 }
 
@@ -158,7 +161,53 @@ func (m *authnProviderManager) AuthenticateUser(ctx context.Context, identifiers
 		return authUser, nil, svcErr
 	}
 
+	values, svcErr := m.settleFederatedSync(ctx, credentials, metadata, authResult, &authUser,
+		selectedProviderName)
+	if svcErr != nil {
+		return authUser, nil, svcErr
+	}
+	if values != nil {
+		return authUser, withSessionValues(authResult.AuthenticatedClaims, values), nil
+	}
 	return authUser, authResult.AuthenticatedClaims, nil
+}
+
+// settleFederatedSync syncs the federated sign-in the provider just verified to the one account holding its
+// link, unless the caller defers it, or runs the deferred sync of the identity pending on any provider in
+// authUser when an authentication by entity ID signs in the account holding its link. A synced identity is
+// cleared from the provider state that held it. It returns what the sign-in keeps to the session, or nil
+// when nothing was synced.
+func (m *authnProviderManager) settleFederatedSync(ctx context.Context, credentials map[string]interface{},
+	metadata *providers.AuthnMetadata, authResult *providers.AuthnResult, authUser *providers.AuthUser,
+	providerName string) (*authnprovidercm.SessionValues, *tidcommon.ServiceError) {
+	owner, identity := providerName, authResult.FederatedIdentity
+	created := false
+	if identity != nil {
+		if metadata != nil && metadata.DeferSync {
+			return nil, nil
+		}
+	} else if _, provisioned := credentials[authnprovidercm.CredentialTypeProvisionedEntityID]; provisioned {
+		owner, identity = findPendingIdentity(*authUser)
+		created = metadata != nil && metadata.Created
+	}
+	if identity == nil || authResult.EntityReference == nil || m.federatedSync == nil {
+		return nil, nil
+	}
+
+	values, synced, svcErr := m.federatedSync.SyncAccount(ctx, *authResult.EntityReference, identity, created)
+	if svcErr != nil {
+		if svcErr.Type == tidcommon.ClientErrorType {
+			return nil, &ErrorFederatedSyncFailed
+		}
+		return nil, &tidcommon.InternalServerError
+	}
+	if !synced {
+		return nil, nil
+	}
+	state, _ := authUser.StateFor(owner)
+	state.PendingIdentity = nil
+	authUser.SetStateFor(owner, state)
+	return values, nil
 }
 
 // GetEntityReference resolves a single entity reference across all providers
@@ -238,12 +287,7 @@ func (m *authnProviderManager) GetEntityReference(ctx context.Context, authUser 
 // provisioned), and the check applies once GetEntityReference resolves it.
 func (m *authnProviderManager) checkSubjectAllowed(
 	ctx context.Context, entityRef *providers.EntityReference) *tidcommon.ServiceError {
-	if entityRef == nil {
-		return nil
-	}
-	constraints, ok := authnprovidercm.SubjectTypeConstraintsFrom(ctx)
-	if !ok || (constraints.PermitsSubjectID(entityRef.EntityID) && constraints.PermitsSubject(
-		providers.EntityCategory(entityRef.EntityCategory), entityRef.EntityType)) {
+	if authnprovidercm.SubjectAllowed(ctx, entityRef) {
 		return nil
 	}
 	m.logger.Debug(ctx, "resolved subject is not allowed for the application",
@@ -277,20 +321,11 @@ func (m *authnProviderManager) ResolveLinkCandidates(ctx context.Context,
 }
 
 // GetUserAvailableAttributes returns the merged attributes available across
-// every provider's state in the AuthUser.
+// every provider's state in the AuthUser, loading each provider's pending attribute token first.
 func (m *authnProviderManager) GetUserAvailableAttributes(ctx context.Context,
 	authUser providers.AuthUser) (*providers.AttributesResponse, *tidcommon.ServiceError) {
-	if !authUser.IsAuthenticated() {
-		m.logger.Error(ctx, "GetUserAvailableAttributes called with unauthenticated authUser")
-		return nil, &tidcommon.InternalServerError
-	}
-
-	available := newAttributesResponse()
-	for _, name := range authUser.ProviderNames() {
-		state, _ := authUser.StateFor(name)
-		mergeAttributes(available, state.Attributes)
-	}
-	return available, nil
+	_, available, svcErr := m.GetUserAttributes(ctx, nil, nil, authUser)
+	return available, svcErr
 }
 
 // GetUserAttributes resolves and merges attributes across every provider in
@@ -653,7 +688,8 @@ func accountLinkingFilters(entityReferenceToken any) []map[string]interface{} {
 }
 
 // updateAuthUser records a provider's authentication or enrollment result in the AuthUser
-// under the selected provider's name.
+// under the selected provider's name. A federated sign-in the provider verified becomes the provider's
+// pending identity; otherwise the provider keeps the one it had.
 func (m *authnProviderManager) updateAuthUser(ctx context.Context, authResult *providers.AuthnResult,
 	authUser providers.AuthUser, selectedProviderName string) (providers.AuthUser, *tidcommon.ServiceError) {
 	if (authResult.AttributeToken == nil && authResult.Attributes == nil) ||
@@ -662,7 +698,10 @@ func (m *authnProviderManager) updateAuthUser(ctx context.Context, authResult *p
 		return authUser, &tidcommon.InternalServerError
 	}
 
-	state := providers.AuthState{}
+	state := providers.AuthState{PendingIdentity: authResult.FederatedIdentity}
+	if previous, ok := authUser.StateFor(selectedProviderName); ok && state.PendingIdentity == nil {
+		state.PendingIdentity = previous.PendingIdentity
+	}
 	if authResult.EntityReferenceToken != nil {
 		state.EntityReferenceToken = authResult.EntityReferenceToken
 	} else {

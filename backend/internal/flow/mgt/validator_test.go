@@ -1643,19 +1643,28 @@ func (s *ValidatorTestSuite) TestValidateModeFlowTypes_IdentityGovernance() {
 	}
 }
 
-// The access change validator plans a role permission change only in a system flow.
-func (s *ValidatorTestSuite) TestValidateModeFlowTypes_AccessChangeValidator() {
-	cases := []struct {
+// The credential setter's reset modes run only in an administrator-initiated flow; its set mode runs in any.
+func (s *ValidatorTestSuite) TestValidateModeFlowTypes_CredentialSetter() {
+	type modeCase struct {
+		mode     string
 		flowType providers.FlowType
 		allowed  bool
-	}{
-		{providers.FlowTypeSystem, true},
-		{providers.FlowTypeAdministration, false},
+	}
+	cases := []modeCase{
+		{executor.ExecutorModeSet, providers.FlowTypeRecovery, true},
+		{executor.ExecutorModeSet, providers.FlowTypeAdminInitiated, true},
+		{"", providers.FlowTypeRegistration, true},
+		{executor.ExecutorModeValidate, providers.FlowTypeAdminInitiated, true},
+		{executor.ExecutorModeValidate, providers.FlowTypeRecovery, false},
+		{executor.ExecutorModeValidate, providers.FlowTypeAdministration, false},
+		{executor.ExecutorModeInvalidate, providers.FlowTypeAdminInitiated, true},
+		{executor.ExecutorModeInvalidate, providers.FlowTypeRecovery, false},
+		{executor.ExecutorModeInvalidate, providers.FlowTypeAdministration, false},
 	}
 	for _, tc := range cases {
-		s.Run(string(tc.flowType), func() {
-			nodes := companionNodes(executor.ExecutorNameAccessChangeValidator)
-			nodes[1].Executor.Mode = executor.ExecutorModeRolePermissionRemoval
+		s.Run(tc.mode+"/"+string(tc.flowType), func() {
+			nodes := companionNodes(executor.ExecutorNameCredentialSetter)
+			nodes[1].Executor.Mode = tc.mode
 
 			err := s.v.validateModeFlowTypes(tc.flowType, nodes)
 
@@ -1663,6 +1672,24 @@ func (s *ValidatorTestSuite) TestValidateModeFlowTypes_AccessChangeValidator() {
 				s.Nil(err)
 				return
 			}
+			s.Require().NotNil(err)
+			s.Equal(ErrorInvalidExecutorConfig.Code, err.Code)
+			s.Equal("error.flowmgtservice.unsupported_executor_mode_flow_type_description", err.ErrorDescription.Key)
+		})
+	}
+}
+
+// The access change validator plans a role permission change, a role unshare or a mandate removal only in a system
+// flow.
+func (s *ValidatorTestSuite) TestValidateModeFlowTypes_AccessChangeValidator() {
+	for _, mode := range []string{executor.ExecutorModeRolePermissionRemoval, executor.ExecutorModeRoleUnshare,
+		executor.ExecutorModeMandateRemoval} {
+		s.Run(mode, func() {
+			nodes := companionNodes(executor.ExecutorNameAccessChangeValidator)
+			nodes[1].Executor.Mode = mode
+
+			s.Nil(s.v.validateModeFlowTypes(providers.FlowTypeSystem, nodes))
+			err := s.v.validateModeFlowTypes(providers.FlowTypeAdministration, nodes)
 			s.Require().NotNil(err)
 			s.Equal(ErrorInvalidExecutorConfig.Code, err.Code)
 			s.Equal("error.flowmgtservice.unsupported_executor_mode_flow_type_description", err.ErrorDescription.Key)
@@ -3510,6 +3537,28 @@ func (s *ValidatorTestSuite) TestValidateInputDefinitions_DefaultMustSatisfyVali
 
 	// Executor inputs do not enforce validation rules, so their defaults are not checked against them.
 	s.Nil(s.v.validateExecutorInputDefaults("task", []providers.InputDefinition{input("abc", rules[0])}))
+}
+
+func (s *ValidatorTestSuite) TestValidatePromptInputsNotOneTimeUse() {
+	promptNode := func(input providers.InputDefinition) providers.NodeDefinition {
+		return providers.NodeDefinition{ID: "prompt", Type: string(common.NodeTypePrompt),
+			Prompts: []providers.PromptDefinition{{}, {Inputs: []providers.InputDefinition{input}}}}
+	}
+	executorNode := providers.NodeDefinition{
+		ID: "verify", Type: string(common.NodeTypeTaskExecution),
+		Executor: &providers.ExecutorDefinition{Name: "test-executor",
+			Inputs: []providers.InputDefinition{{Identifier: "otp", OneTimeUse: true}}},
+	}
+
+	s.Nil(s.v.validatePromptInputsNotOneTimeUse(
+		[]providers.NodeDefinition{promptNode(providers.InputDefinition{Identifier: "otp"}), executorNode}),
+		"an executor input may be one time use")
+
+	err := s.v.validatePromptInputsNotOneTimeUse([]providers.NodeDefinition{
+		promptNode(providers.InputDefinition{Identifier: "otp", OneTimeUse: true}), executorNode})
+	s.Require().NotNil(err)
+	s.Equal(ErrorInvalidInputConfig.Code, err.Code)
+	s.Equal(map[string]string{"nodeID": "prompt", "inputID": "otp"}, err.ErrorDescription.Params)
 }
 
 func (s *ValidatorTestSuite) TestValidateConstantInputsNotPrompted() {

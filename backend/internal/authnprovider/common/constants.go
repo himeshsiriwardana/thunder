@@ -121,3 +121,7 @@ func FindReservedCredentialType(credentials map[string]interface{}) (string, boo
 	}
 	return "", false
 }
+
+// ClaimSessionValues is the reserved authenticated-claims key a provider returns SessionValues under.
+// Flows read it into their runtime data instead of copying it as a claim.
+const ClaimSessionValues = "__sessionValues"

@@ -20,8 +20,10 @@ import (
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/thunder-id/thunderid/internal/attributeverification"
+	authnprovidercm "github.com/thunder-id/thunderid/internal/authnprovider/common"
 	"github.com/thunder-id/thunderid/internal/entity"
 	"github.com/thunder-id/thunderid/internal/entitytype"
+	entitytypemodel "github.com/thunder-id/thunderid/internal/entitytype/model"
 	"github.com/thunder-id/thunderid/internal/identitygovernance"
 	oupkg "github.com/thunder-id/thunderid/internal/ou"
 	"github.com/thunder-id/thunderid/internal/role"
@@ -61,9 +63,23 @@ type UserServiceInterface interface {
 	UpdateUser(ctx context.Context, userID string, user *providers.User) (*providers.User, *tidcommon.ServiceError)
 	UpdateUserAttributes(ctx context.Context, userID string,
 		attributes json.RawMessage) (*providers.User, *tidcommon.ServiceError)
+	// UpdateSelfUserAttributes updates the signed-in user's own attributes. A change to a contact attribute needs
+	// a recent sign-in.
+	UpdateSelfUserAttributes(ctx context.Context, attributes json.RawMessage) (*providers.User, *tidcommon.ServiceError)
 	GetUserMetadata(ctx context.Context, userID string) (*entitytype.EntityType, *tidcommon.ServiceError)
 	UpdateUserCredentials(ctx context.Context, userID string,
 		credentials json.RawMessage) *tidcommon.ServiceError
+	// UpdateSelfUserCredential changes one of the signed-in user's own credentials. A credential the user holds
+	// needs its current value; one the user does not hold yet needs a recent sign-in.
+	UpdateSelfUserCredential(ctx context.Context, request UpdateSelfUserCredentialRequest) *tidcommon.ServiceError
+	// ValidateRemoveUserCredential runs the checks of RemoveUserCredential, changing nothing.
+	ValidateRemoveUserCredential(ctx context.Context, userID, credentialType string) *tidcommon.ServiceError
+	// RemoveUserCredential removes one credential the user's type declares, so its value no longer
+	// authenticates, and returns the credential marker the removal wrote.
+	RemoveUserCredential(ctx context.Context, userID, credentialType string) (string, *tidcommon.ServiceError)
+	// IsUserCredentialUnchangedSince reports whether no credential change was written to the user since the
+	// removal that returned marker.
+	IsUserCredentialUnchangedSince(ctx context.Context, userID, marker string) (bool, *tidcommon.ServiceError)
 	DeleteUser(ctx context.Context, userID string) *tidcommon.ServiceError
 	ResolveUserOUHandle(ctx context.Context, user *providers.User) *tidcommon.ServiceError
 	SetDependencyRegistry(r resourcedependency.Registry)
@@ -942,18 +958,107 @@ func (us *userService) updateUser(
 	return user, nil
 }
 
+// checkSelfContactAttributeChange asks for a recent sign-in when the user's own contact attributes (email and
+// mobile types) are added, changed or removed.
+func (us *userService) checkSelfContactAttributeChange(
+	ctx context.Context, user providers.User, attributes json.RawMessage,
+) *tidcommon.ServiceError {
+	changed, svcErr := us.changesContactAttribute(ctx, user, attributes)
+	if svcErr != nil || !changed {
+		return svcErr
+	}
+
+	return security.RequireRecentAuthentication(ctx, getSelfServiceMaxAge())
+}
+
+// validateUserAttributes checks the new attributes the way the write does, without writing them.
+func (us *userService) validateUserAttributes(ctx context.Context, logger *log.Logger, userID string,
+	attributes json.RawMessage) *tidcommon.ServiceError {
+	err := us.entityService.ValidateAttributes(ctx, userID, attributes)
+	if err == nil {
+		return nil
+	}
+	if svcErr := mapEntityError(err); svcErr != nil {
+		return svcErr
+	}
+
+	return logErrorAndReturnServerError(ctx, logger, "Failed to validate user attributes", err,
+		log.MaskedString(log.LoggerKeyUserID, userID))
+}
+
+// changesContactAttribute reports whether the new attributes add, change or remove a contact attribute.
+func (us *userService) changesContactAttribute(
+	ctx context.Context, user providers.User, attributes json.RawMessage,
+) (bool, *tidcommon.ServiceError) {
+	schemaAttributes, svcErr := us.entityTypeService.GetAttributes(ctx, entitytype.TypeCategoryUser, user.Type,
+		entitytype.AttributeFilter{AllowNonCredential: true})
+	if svcErr != nil {
+		return false, logErrorAndReturnServerError(ctx, us.logger, "Failed to get attributes from schema",
+			fmt.Errorf("schema service error: %s", svcErr.ErrorDescription.DefaultValue),
+			log.MaskedString(log.LoggerKeyUserID, user.ID))
+	}
+
+	current := map[string]any{}
+	if len(user.Attributes) > 0 {
+		if err := json.Unmarshal(user.Attributes, &current); err != nil {
+			return false, logErrorAndReturnServerError(ctx, us.logger, "Failed to read the stored user attributes", err,
+				log.MaskedString(log.LoggerKeyUserID, user.ID))
+		}
+	}
+
+	requested := map[string]any{}
+	if err := json.Unmarshal(attributes, &requested); err != nil {
+		return false, &ErrorInvalidRequestFormat
+	}
+
+	for _, attribute := range schemaAttributes {
+		if !entitytypemodel.IsContactType(attribute.Type) {
+			continue
+		}
+
+		// Compared as the entity service compares a contact to keep its verification.
+		if contactValue(attribute.Type, current[attribute.Attribute]) !=
+			contactValue(attribute.Type, requested[attribute.Attribute]) {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// contactValue returns the comparable form of a contact attribute's value: a string in its canonical form, or
+// the JSON of any other value, so a value of another type still counts as a change.
+func contactValue(attributeType string, value any) string {
+	if text, ok := value.(string); ok {
+		return entitytypemodel.CanonicalContactValue(attributeType, text)
+	}
+	encoded, _ := json.Marshal(value)
+	return string(encoded)
+}
+
 // UpdateUserAttributes updates only the attributes of a user while preserving immutable fields.
 func (us *userService) UpdateUserAttributes(
 	ctx context.Context, userID string, attributes json.RawMessage,
 ) (*providers.User, *tidcommon.ServiceError) {
-	updated, svcErr := us.updateUserAttributes(ctx, userID, attributes)
+	updated, svcErr := us.updateUserAttributes(ctx, userID, attributes, false)
 	us.publishUserEvent(ctx, audit.EventUserUpdate, audit.ActionUpdate, userID, svcErr)
 	return updated, svcErr
 }
 
-// updateUserAttributes updates only the attributes of a user without publishing its audit event.
+// UpdateSelfUserAttributes updates the signed-in user's own attributes.
+func (us *userService) UpdateSelfUserAttributes(
+	ctx context.Context, attributes json.RawMessage,
+) (*providers.User, *tidcommon.ServiceError) {
+	userID := security.GetSubject(ctx)
+	updated, svcErr := us.updateUserAttributes(ctx, userID, attributes, true)
+	us.publishUserEvent(ctx, audit.EventUserUpdate, audit.ActionUpdate, userID, svcErr)
+	return updated, svcErr
+}
+
+// updateUserAttributes updates only the attributes of a user without publishing its audit event. self says
+// the signed-in user is changing their own attributes, which asks for a recent sign-in to change a contact.
 func (us *userService) updateUserAttributes(
-	ctx context.Context, userID string, attributes json.RawMessage,
+	ctx context.Context, userID string, attributes json.RawMessage, self bool,
 ) (*providers.User, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentName))
 	logger.Debug(ctx, "Updating user attributes", log.MaskedString(log.LoggerKeyUserID, userID))
@@ -1023,6 +1128,16 @@ func (us *userService) updateUserAttributes(
 		return nil, svcErr
 	}
 
+	if self {
+		// An invalid value is reported before the sign-in age.
+		if svcErr := us.validateUserAttributes(ctx, logger, userID, attributes); svcErr != nil {
+			return nil, svcErr
+		}
+		if svcErr := us.checkSelfContactAttributeChange(ctx, existingUser, attributes); svcErr != nil {
+			return nil, svcErr
+		}
+	}
+
 	existingUser.Attributes = attributes
 
 	if err := us.entityService.UpdateAttributes(ctx, userID, attributes); err != nil {
@@ -1068,12 +1183,15 @@ func (us *userService) UpdateUserCredentials(
 
 // publishCredentialUpdate publishes the audit event of an attempt to set a user's credentials. A flow on the
 // server's authority, such as a password reset through the recovery flow, runs with the subject of the
-// request it came in on, which a public path lets anyone's bearer token be. Its actor is therefore set
-// explicitly: the user whose credentials were set, or anonymous when they were not.
+// request it came in on, which a public path lets anyone's bearer token be. A step sent without a token in a flow
+// an administrator started, such as a user completing a credential reset, runs as that administrator rebuilt
+// from the flow. In both cases the actor is set explicitly: the user whose credentials were set, or anonymous
+// when they were not. Any other caller, including that administrator sending the step with their own token, is
+// the actor.
 func (us *userService) publishCredentialUpdate(ctx context.Context, userID string, svcErr *tidcommon.ServiceError) {
 	target := audit.Ref{Type: audit.TargetTypeUser, ID: userID}
 	payload := audit.ChangePayload(ctx, target, audit.ActionUpdate, svcErr)
-	if security.IsRuntimeContext(ctx) {
+	if security.IsRuntimeContext(ctx) || security.IsRecordedCaller(ctx) {
 		actor := audit.Actor{Type: audit.ActorTypeAnonymous}
 		if svcErr == nil {
 			actor = audit.Actor{Type: audit.ActorTypeUser, ID: userID}
@@ -1121,33 +1239,8 @@ func (us *userService) updateUserCredentials(
 		}
 	}
 
-	// Fetch user outside the transaction to resolve the OU ID for the authorization check.
-	existingEntity, err := us.entityService.GetEntityProfile(ctx, userID)
-	if err != nil {
-		if errors.Is(err, entity.ErrEntityNotFound) {
-			logger.Debug(ctx, "User not found", log.MaskedString(log.LoggerKeyUserID, userID))
-			return &ErrorUserNotFound
-		}
-		return logErrorAndReturnServerError(ctx, logger, "Failed to retrieve user", err,
-			log.MaskedString(log.LoggerKeyUserID, userID))
-	}
-	if existingEntity.Category != providers.EntityCategoryUser {
-		return &ErrorUserNotFound
-	}
-	existingUser := entityToUser(existingEntity)
-
-	// Check authz outside the transaction so a denial is returned directly without a rollback.
-	if svcErr := us.checkUserAccess(
-		ctx, security.ActionUpdateUser, existingUser.OUID, userID); svcErr != nil {
-		return us.sharedUserRefusal(ctx, userID, existingUser.OUID, svcErr)
-	}
-
-	if svcErr := us.authzService.CanControlEntity(ctx, userID); svcErr != nil {
-		return svcErr
-	}
-
-	// Check if user is declarative (immutable)
-	if svcErr := us.checkUserMutable(ctx, userID, logger); svcErr != nil {
+	existingEntity, svcErr := us.checkCredentialWrite(ctx, logger, userID)
+	if svcErr != nil {
 		return svcErr
 	}
 
@@ -1165,6 +1258,105 @@ func (us *userService) updateUserCredentials(
 		plaintextCreds[credTypeStr] = stringValue
 	}
 
+	return us.writeUserCredentials(ctx, logger, userID, existingEntity, plaintextCreds, written)
+}
+
+// UpdateSelfUserCredential changes one of the signed-in user's own credentials.
+func (us *userService) UpdateSelfUserCredential(
+	ctx context.Context, request UpdateSelfUserCredentialRequest,
+) *tidcommon.ServiceError {
+	userID := security.GetSubject(ctx)
+	var written bool
+	svcErr := us.updateSelfUserCredential(ctx, userID, request, &written)
+	auditErr := svcErr
+	if written {
+		auditErr = nil
+	}
+	us.publishCredentialUpdate(ctx, userID, auditErr)
+	return svcErr
+}
+
+// updateSelfUserCredential changes one of the user's own credentials without publishing its audit event, and
+// sets written once the credential is stored.
+func (us *userService) updateSelfUserCredential(
+	ctx context.Context, userID string, request UpdateSelfUserCredentialRequest, written *bool,
+) *tidcommon.ServiceError {
+	logger := us.logger
+	logger.Debug(ctx, "Updating the user's own credential", log.MaskedString(log.LoggerKeyUserID, userID))
+
+	if strings.TrimSpace(userID) == "" {
+		return &ErrorAuthenticationFailed
+	}
+	if request.Name == "" || request.NewValue == "" {
+		return &ErrorMissingCredentialChange
+	}
+	// Only schema-defined credentials are changed here; passkeys have their own registration.
+	if CredentialType(request.Name).IsSystemManaged() {
+		return &ErrorInvalidCredential
+	}
+
+	existingEntity, svcErr := us.checkCredentialWrite(ctx, logger, userID)
+	if svcErr != nil {
+		return svcErr
+	}
+	if svcErr := us.checkDeclaredCredential(ctx, logger, existingEntity.Type, userID, request.Name); svcErr != nil {
+		return svcErr
+	}
+	plaintextCreds := map[string]string{request.Name: request.NewValue}
+	plaintextJSON, err := json.Marshal(plaintextCreds)
+	if err != nil {
+		return logErrorAndReturnServerError(ctx, logger, "Failed to marshal credentials", err,
+			log.MaskedString(log.LoggerKeyUserID, userID))
+	}
+	// A new value the type refuses is reported before the current value or the sign-in age.
+	if err := us.entityService.ValidateCredentials(ctx, userID, plaintextJSON); err != nil {
+		return us.credentialUpdateError(ctx, logger, userID, err)
+	}
+	if svcErr := us.checkCredentialProof(ctx, logger, userID, request); svcErr != nil {
+		return svcErr
+	}
+
+	return us.writeUserCredentials(ctx, logger, userID, existingEntity, plaintextCreds, written)
+}
+
+// checkCredentialProof asks for the current value of a credential the user holds, and for a recent sign-in to set
+// one they do not hold yet.
+func (us *userService) checkCredentialProof(ctx context.Context, logger *log.Logger, userID string,
+	request UpdateSelfUserCredentialRequest) *tidcommon.ServiceError {
+	held, err := us.entityService.GetHeldCredentialTypes(ctx, userID)
+	if err != nil {
+		return logErrorAndReturnServerError(ctx, logger, "Failed to read the user's credentials", err,
+			log.MaskedString(log.LoggerKeyUserID, userID))
+	}
+	if !slices.Contains(held, request.Name) {
+		return security.RequireRecentAuthentication(ctx, getSelfServiceMaxAge())
+	}
+	if request.CurrentValue == "" {
+		return &ErrorCurrentCredentialRequired
+	}
+	return us.verifyCurrentCredential(ctx, logger, userID, request.Name, request.CurrentValue)
+}
+
+// verifyCurrentCredential checks the current value of a credential the user holds. Account lockout does not
+// apply: the caller is already signed in, and request volume is left to rate limiting.
+func (us *userService) verifyCurrentCredential(ctx context.Context, logger *log.Logger, userID, name,
+	value string) *tidcommon.ServiceError {
+	_, _, err := us.entityService.AuthenticateEntityByID(ctx, userID, map[string]any{name: value})
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, entity.ErrAuthenticationFailed) {
+		return &ErrorInvalidCurrentCredential
+	}
+	return logErrorAndReturnServerError(ctx, logger, "Failed to verify the user's current credential", err,
+		log.MaskedString(log.LoggerKeyUserID, userID))
+}
+
+// writeUserCredentials stores the user's new credentials and sets written once they are stored, since a failure
+// after that leaves them changed.
+func (us *userService) writeUserCredentials(ctx context.Context, logger *log.Logger, userID string,
+	existingEntity *providers.Entity, plaintextCreds map[string]string, written *bool) *tidcommon.ServiceError {
+	existingUser := entityToUser(existingEntity)
 	plaintextJSON, err := json.Marshal(plaintextCreds)
 	if err != nil {
 		return logErrorAndReturnServerError(ctx, logger, "Failed to marshal credentials", err,
@@ -1182,7 +1374,7 @@ func (us *userService) updateUserCredentials(
 
 	logger.Debug(ctx, "Successfully updated user credentials",
 		log.MaskedString(log.LoggerKeyUserID, userID),
-		log.Int("credentialTypesCount", len(credentialsMap)))
+		log.Int("credentialTypesCount", len(plaintextCreds)))
 	us.captureCredentials(ctx, &existingUser, existingUser.Attributes, plaintextCreds)
 	return nil
 }
@@ -1198,6 +1390,154 @@ func (us *userService) credentialUpdateError(ctx context.Context, logger *log.Lo
 	}
 	return logErrorAndReturnServerError(ctx, logger, "Failed to update user credentials", err,
 		log.MaskedString(log.LoggerKeyUserID, userID))
+}
+
+// ValidateRemoveUserCredential checks whether the caller may invalidate the user's credential and whether
+// the user's type declares it, without changing persistent state.
+func (us *userService) ValidateRemoveUserCredential(ctx context.Context, userID,
+	credentialType string) *tidcommon.ServiceError {
+	return us.checkCredentialRemoval(ctx, us.logger, userID, credentialType)
+}
+
+// RemoveUserCredential removes the user's credential the way a direct change replaces one: the entity service
+// revokes what the user was given before it and ends their sessions. When revoking after the removal fails, the
+// credential is already removed.
+func (us *userService) RemoveUserCredential(ctx context.Context, userID,
+	credentialType string) (string, *tidcommon.ServiceError) {
+	var written bool
+	marker, svcErr := us.removeUserCredential(ctx, userID, credentialType, &written)
+	auditErr := svcErr
+	if written {
+		auditErr = nil
+	}
+	target := audit.Ref{Type: audit.TargetTypeUser, ID: userID}
+	payload := audit.ChangePayload(ctx, target, audit.ActionUpdate, auditErr).
+		WithDetails(map[string]string{audit.DetailCredentialType: credentialType})
+	eventbus.TryPublish(ctx, us.bus, eventbus.NewEvent(ctx, audit.EventUserCredentialInvalidate).With(payload))
+	return marker, svcErr
+}
+
+// removeUserCredential removes the user's credential without publishing its audit event, and sets
+// written once it is removed, since a failure after that leaves it removed.
+func (us *userService) removeUserCredential(ctx context.Context, userID, credentialType string,
+	written *bool) (string, *tidcommon.ServiceError) {
+	if svcErr := us.checkCredentialRemoval(ctx, us.logger, userID, credentialType); svcErr != nil {
+		return "", svcErr
+	}
+
+	marker, err := us.entityService.RemoveCredential(ctx, userID, credentialType)
+	if err != nil {
+		// The credential is removed, but revoking what was issued while it was removed failed.
+		if errors.Is(err, entity.ErrRevocationIncomplete) {
+			*written = true
+		}
+		return "", us.credentialUpdateError(ctx, us.logger, userID, err)
+	}
+	*written = true
+	us.logger.Debug(ctx, "Invalidated user credential", log.MaskedString(log.LoggerKeyUserID, userID),
+		log.String("credentialType", credentialType))
+	return marker, nil
+}
+
+// IsUserCredentialUnchangedSince reports whether no credential change was written to the user since the removal
+// that returned marker, so the reset that removal started can still be completed. Every write of a credential the
+// user's type declares stamps a new credential marker, so a later change shows as a different value. A passkey is
+// not such a credential and does not move it. A deleted user counts as changed.
+func (us *userService) IsUserCredentialUnchangedSince(ctx context.Context, userID,
+	marker string) (bool, *tidcommon.ServiceError) {
+	if strings.TrimSpace(userID) == "" || marker == "" {
+		return false, nil
+	}
+	existing, err := us.entityService.GetEntity(ctx, userID)
+	if err != nil {
+		if errors.Is(err, entity.ErrEntityNotFound) {
+			return false, nil
+		}
+		return false, logErrorAndReturnServerError(ctx, us.logger, "Failed to retrieve user", err,
+			log.MaskedString(log.LoggerKeyUserID, userID))
+	}
+	var attrs map[string]any
+	if len(existing.SystemAttributes) > 0 {
+		if err := json.Unmarshal(existing.SystemAttributes, &attrs); err != nil {
+			return false, logErrorAndReturnServerError(ctx, us.logger, "Failed to parse the user's system attributes",
+				err, log.MaskedString(log.LoggerKeyUserID, userID))
+		}
+	}
+	current, _ := attrs[authnprovidercm.SystemAttrCredentialUpdatedAt].(string)
+	return current == marker, nil
+}
+
+// checkCredentialRemoval refuses an invalidation the caller may not make: an unknown user, a user the
+// caller may not update or control, a user a declaration or control plane owns, and a credential the user's
+// type does not declare, including a system-managed one such as a passkey.
+func (us *userService) checkCredentialRemoval(ctx context.Context, logger *log.Logger, userID,
+	credentialType string) *tidcommon.ServiceError {
+	if strings.TrimSpace(userID) == "" {
+		return &ErrorMissingUserID
+	}
+	if strings.TrimSpace(credentialType) == "" || CredentialType(credentialType).IsSystemManaged() {
+		return &ErrorInvalidCredential
+	}
+	existingEntity, svcErr := us.checkCredentialWrite(ctx, logger, userID)
+	if svcErr != nil {
+		return svcErr
+	}
+	return us.checkDeclaredCredential(ctx, logger, existingEntity.Type, userID, credentialType)
+}
+
+// checkCredentialWrite returns the user whose credentials the caller is about to change, refusing an unknown user,
+// a user the caller may not update or control, and a user a declaration or control plane owns. The checks run
+// outside any transaction, so a refusal is returned without a rollback.
+func (us *userService) checkCredentialWrite(ctx context.Context, logger *log.Logger,
+	userID string) (*providers.Entity, *tidcommon.ServiceError) {
+	existingEntity, err := us.entityService.GetEntityProfile(ctx, userID)
+	if err != nil {
+		if errors.Is(err, entity.ErrEntityNotFound) {
+			logger.Debug(ctx, "User not found", log.MaskedString(log.LoggerKeyUserID, userID))
+			return nil, &ErrorUserNotFound
+		}
+		return nil, logErrorAndReturnServerError(ctx, logger, "Failed to retrieve user", err,
+			log.MaskedString(log.LoggerKeyUserID, userID))
+	}
+	if existingEntity.Category != providers.EntityCategoryUser {
+		return nil, &ErrorUserNotFound
+	}
+	if svcErr := us.checkUserAccess(ctx, security.ActionUpdateUser, existingEntity.OUID, userID); svcErr != nil {
+		return nil, us.sharedUserRefusal(ctx, userID, existingEntity.OUID, svcErr)
+	}
+	if svcErr := us.authzService.CanControlEntity(ctx, userID); svcErr != nil {
+		return nil, svcErr
+	}
+	if svcErr := us.checkUserMutable(ctx, userID, logger); svcErr != nil {
+		return nil, svcErr
+	}
+	return existingEntity, nil
+}
+
+// checkDeclaredCredential refuses a credential the user's type does not declare as a string. A number credential
+// is not hashed when a user is created, so it is not removed this way.
+func (us *userService) checkDeclaredCredential(ctx context.Context, logger *log.Logger, userType, userID,
+	credentialType string) *tidcommon.ServiceError {
+	if us.entityTypeService == nil {
+		logger.Error(ctx, "Entity type service is not configured for user operations")
+		return &tidcommon.InternalServerError
+	}
+	declared, svcErr := us.entityTypeService.GetAttributes(ctx, entitytype.TypeCategoryUser, userType,
+		entitytype.AttributeFilter{AllowCredential: true})
+	if svcErr != nil {
+		if svcErr.Code == entitytype.ErrorEntityTypeNotFound.Code {
+			return &ErrorEntityTypeNotFound
+		}
+		return logErrorAndReturnServerError(ctx, logger, "Failed to get credential attributes from schema",
+			fmt.Errorf("schema service error: %s", svcErr.ErrorDescription.DefaultValue),
+			log.MaskedString(log.LoggerKeyUserID, userID))
+	}
+	for _, info := range declared {
+		if info.Attribute == credentialType && info.Type == entitytypemodel.TypeString {
+			return nil
+		}
+	}
+	return &ErrorInvalidCredential
 }
 
 // DeleteUser deletes the user with the given ID.

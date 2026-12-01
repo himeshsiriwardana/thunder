@@ -84,7 +84,15 @@ interface TabConfig {
   render: () => ReactNode;
 }
 
-export default function UserEditPage() {
+export interface UserEditPageProps {
+  /**
+   * Renders the "Sessions" tab content. Only a host app whose server keeps SSO sessions supplies it, so
+   * the tab is omitted entirely when this is not provided.
+   */
+  renderSessions?: (userId: string) => ReactNode;
+}
+
+export default function UserEditPage({renderSessions = undefined}: UserEditPageProps) {
   const navigate = useNavigate();
   const {t} = useTranslation();
   const logger = useLogger('UserEditPage');
@@ -152,6 +160,15 @@ export default function UserEditPage() {
       });
   }, [userTypeDetails, resolveDisplayName]);
 
+  // A reset link resets only a text credential; the flow refuses a number credential.
+  const resetLinkFieldNames: string[] = useMemo(
+    () =>
+      Object.entries(userTypeDetails?.schema ?? {})
+        .filter(([, fieldDef]) => fieldDef.type === 'string' && fieldDef.credential)
+        .map(([fieldName]) => fieldName),
+    [userTypeDetails],
+  );
+
   const displayName = user?.display ?? user?.id ?? '';
 
   useEffect(
@@ -184,6 +201,8 @@ export default function UserEditPage() {
     enabled: Boolean(userId),
     // The tab's sentences say what access means for a user (affiliation): `users:organizationAccess.*`.
     wordingNamespace: 'users',
+    // Unsharing a user revokes the user's tokens in the units that lose it.
+    revokesOnUnshare: true,
   });
 
   // useMutation returns a fresh object every render, so depending on the mutation itself gave
@@ -458,7 +477,22 @@ export default function UserEditPage() {
     tabs.push({
       key: 'credentials',
       label: t('users:manageUser.tabs.credentials', 'Credentials'),
-      render: () => <CredentialsTabPanel userId={userId!} credentialFields={credentialFields} />,
+      render: () => (
+        <CredentialsTabPanel
+          userId={userId!}
+          credentialFields={credentialFields}
+          resetLinkFieldNames={resetLinkFieldNames}
+          accessStatus={user.status?.value}
+        />
+      ),
+    });
+  }
+
+  if (renderSessions) {
+    tabs.push({
+      key: 'sessions',
+      label: t('users:manageUser.tabs.sessions', 'Sessions'),
+      render: () => renderSessions(userId!),
     });
   }
 

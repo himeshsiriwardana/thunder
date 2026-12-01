@@ -18,6 +18,7 @@ import (
 	authnprovidercm "github.com/thunder-id/thunderid/internal/authnprovider/common"
 	authzdetailcommon "github.com/thunder-id/thunderid/internal/authzdetail/common"
 	"github.com/thunder-id/thunderid/internal/flow/session"
+	"github.com/thunder-id/thunderid/internal/idp"
 	oauthconfig "github.com/thunder-id/thunderid/internal/oauth/config"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/dpop"
@@ -28,6 +29,7 @@ import (
 	oauth2utils "github.com/thunder-id/thunderid/internal/oauth/oauth2/utils"
 	"github.com/thunder-id/thunderid/internal/system/jose/jwt"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/utils"
 )
 
 // refreshTokenGrantHandler handles the refresh token grant type.
@@ -112,15 +114,15 @@ func (h *refreshTokenGrantHandler) ValidateGrant(ctx context.Context, tokenReque
 // resolveRefreshToken validates the presented refresh token and confirms it was issued to the
 // requesting client. ValidateRefreshToken enforces the RFC 7009 deny list, so a revoked token is
 // rejected as invalid_grant like any other invalid token and an unavailable deny list fails closed
-// with a server_error.
+// with a server_error. It returns the token's claims and the binding the new tokens carry.
 func (h *refreshTokenGrantHandler) resolveRefreshToken(ctx context.Context,
 	tokenRequest *model.TokenRequest, logger *log.Logger) (
-	*tokenservice.RefreshTokenClaims, *model.ErrorResponse) {
+	*tokenservice.RefreshTokenClaims, tokenservice.SessionBinding, *model.ErrorResponse) {
 	refreshTokenClaims, err := h.tokenValidator.ValidateRefreshToken(ctx, tokenRequest.RefreshToken)
 	if err != nil {
 		logger.Debug(ctx, "Failed to validate refresh token", log.Error(err))
 		if errors.Is(err, revocation.ErrEnforcementUnavailable) {
-			return nil, &model.ErrorResponse{
+			return nil, tokenservice.SessionBinding{}, &model.ErrorResponse{
 				Error:            constants.ErrorServerError,
 				ErrorDescription: "Token revocation status could not be verified",
 			}
@@ -131,7 +133,7 @@ func (h *refreshTokenGrantHandler) resolveRefreshToken(ctx context.Context,
 		if errors.Is(err, revocation.ErrTokenIDRevoked) {
 			h.revokeTokenFamilyOnReplay(ctx, tokenRequest.RefreshToken, logger)
 		}
-		return nil, &model.ErrorResponse{
+		return nil, tokenservice.SessionBinding{}, &model.ErrorResponse{
 			Error:            constants.ErrorInvalidGrant,
 			ErrorDescription: "Invalid refresh token",
 		}
@@ -140,13 +142,19 @@ func (h *refreshTokenGrantHandler) resolveRefreshToken(ctx context.Context,
 	// A client may only redeem refresh tokens issued to it.
 	if refreshTokenClaims.ClientID != tokenRequest.ClientID {
 		logger.Debug(ctx, "Refresh token does not belong to the requesting client")
-		return nil, &model.ErrorResponse{
+		return nil, tokenservice.SessionBinding{}, &model.ErrorResponse{
 			Error:            constants.ErrorInvalidGrant,
 			ErrorDescription: "Invalid refresh token",
 		}
 	}
 
-	return refreshTokenClaims, nil
+	binding, err := tokenservice.ResolveBinding(providers.GrantTypeRefreshToken, tokenservice.SessionBinding{
+		SessionID: refreshTokenClaims.SessionID, TokenFamilyID: refreshTokenClaims.TokenFamilyID})
+	if err != nil {
+		return nil, tokenservice.SessionBinding{}, tokenBuildErrorResponse(ctx, logger, err,
+			"Failed to generate access token")
+	}
+	return refreshTokenClaims, binding, nil
 }
 
 // getCachedAttributes returns the user attributes held in the attribute cache entry with the given ID, and the
@@ -181,7 +189,7 @@ func (h *refreshTokenGrantHandler) HandleGrant(ctx context.Context, tokenRequest
 	*model.TokenResponseDTO, *model.ErrorResponse) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "RefreshTokenGrantHandler"))
 
-	refreshTokenClaims, errResp := h.resolveRefreshToken(ctx, tokenRequest, logger)
+	refreshTokenClaims, binding, errResp := h.resolveRefreshToken(ctx, tokenRequest, logger)
 	if errResp != nil {
 		return nil, errResp
 	}
@@ -248,6 +256,13 @@ func (h *refreshTokenGrantHandler) HandleGrant(ctx context.Context, tokenRequest
 		targetRS = resolved
 	}
 
+	// Get user attributes from attribute cache.
+	// cacheEntry is kept so its current TTLSeconds can be compared later.
+	attrs, cacheEntry, errResp := h.getCachedAttributes(ctx, refreshTokenClaims.AttributeCacheID, logger)
+	if errResp != nil {
+		return nil, errResp
+	}
+
 	// Only a resource server whose owner declared its permissions hierarchical narrows by coverage.
 	delimiter := hierarchyDelimiter(targetRS)
 
@@ -268,7 +283,8 @@ func (h *refreshTokenGrantHandler) HandleGrant(ctx context.Context, tokenRequest
 			return nil, scopeErr
 		}
 		authorizedNonOidc, authzErr := h.reauthorizeScopes(
-			ctx, subjectEntity, targetRS.ID, downscopedNonOidc, grantedDetails, refreshTokenClaims.OUID, logger)
+			ctx, subjectEntity, targetRS.ID, downscopedNonOidc, grantedDetails, refreshTokenClaims.OUID, cacheEntry,
+			logger)
 		if authzErr != nil {
 			return nil, authzErr
 		}
@@ -278,13 +294,6 @@ func (h *refreshTokenGrantHandler) HandleGrant(ctx context.Context, tokenRequest
 	}
 
 	newTokenScopes = compactPermissionScopes(newTokenScopes, oidcScopes, targetRS)
-
-	// Get user attributes from attribute cache.
-	// cacheEntry is kept so its current TTLSeconds can be compared later.
-	attrs, cacheEntry, errResp := h.getCachedAttributes(ctx, refreshTokenClaims.AttributeCacheID, logger)
-	if errResp != nil {
-		return nil, errResp
-	}
 
 	authorizationDetails, detailsErr := modifyGrantedAuthorizationDetails(ctx, h.authzDetails,
 		grantedDetails, tokenRequest.AuthorizationDetails)
@@ -306,8 +315,9 @@ func (h *refreshTokenGrantHandler) HandleGrant(ctx context.Context, tokenRequest
 		ClaimsLocales:        refreshTokenClaims.ClaimsLocales,
 		ValidityPeriod:       userSubConfig.ValidityPeriodOrZero(),
 		DPoPJkt:              dpop.GetJkt(ctx),
-		TokenFamilyID:        refreshTokenClaims.TokenFamilyID,
+		TokenFamilyID:        binding.TokenFamilyID,
 		AuthorizationDetails: authorizationDetails,
+		AuthTime:             refreshTokenClaims.AuthTime,
 	}
 	setRefreshSubjectIdentity(accessTokenCtx, subjectEntity, cacheEntry)
 	// Replay the on-behalf-of decision frozen at issuance, sourced from the stored marker
@@ -323,7 +333,7 @@ func (h *refreshTokenGrantHandler) HandleGrant(ctx context.Context, tokenRequest
 	// Prepare the token response
 	tokenResponse := &model.TokenResponseDTO{
 		AccessToken:                     *accessToken,
-		SessionID:                       refreshTokenClaims.SessionID,
+		SessionID:                       binding.SessionID,
 		RefreshableAuthorizationDetails: grantedDetails,
 		OUID:                            refreshTokenClaims.OUID,
 	}
@@ -337,7 +347,7 @@ func (h *refreshTokenGrantHandler) HandleGrant(ctx context.Context, tokenRequest
 			UserAttributes:  attrs,
 			OAuthApp:        oauthApp,
 			ClaimsRequest:   refreshTokenClaims.ClaimsRequest,
-			SessionID:       refreshTokenClaims.SessionID,
+			SessionID:       binding.SessionID,
 			SubjectEntityID: accessToken.SubjectID,
 		})
 		if idErr != nil {
@@ -356,7 +366,7 @@ func (h *refreshTokenGrantHandler) HandleGrant(ctx context.Context, tokenRequest
 			refreshTokenClaims.Sub, audiences,
 			refreshTokenClaims.GrantType, newTokenScopes,
 			refreshTokenClaims.ClaimsRequest, refreshTokenClaims.ClaimsLocales,
-			refreshTokenClaims.AttributeCacheID, refreshTokenClaims.TokenFamilyID,
+			refreshTokenClaims.AttributeCacheID, binding.TokenFamilyID,
 			refreshTokenClaims.Exp)
 		if errResp != nil && errResp.Error != "" {
 			logger.Error(ctx, "Failed to issue refresh token", log.String("error", errResp.Error))
@@ -392,7 +402,7 @@ func (h *refreshTokenGrantHandler) HandleGrant(ctx context.Context, tokenRequest
 		return nil, errResp
 	}
 
-	h.recordSessionActivity(ctx, refreshTokenClaims.SessionID, logger)
+	h.recordSessionActivity(ctx, binding.SessionID, logger)
 
 	return tokenResponse, nil
 }
@@ -466,6 +476,7 @@ func (h *refreshTokenGrantHandler) IssueRefreshToken(
 		AuthorizationDetails: tokenResponse.RefreshableAuthorizationDetails,
 		SubjectEntityID:      tokenResponse.AccessToken.SubjectID,
 		OUID:                 issuingOUID(tokenResponse),
+		AuthTime:             tokenResponse.AccessToken.AuthTime,
 	}
 	if oauthApp.ShouldAppendActorClaim() {
 		tokenCtx.ActorSub = oauthApp.ID
@@ -735,11 +746,12 @@ func (h *refreshTokenGrantHandler) verifyStillInIssuingOU(ctx context.Context, s
 }
 
 // reauthorizeScopes re-evaluates the subject's permission scopes against their current role and group
-// assignments, dropping the ones they no longer hold. With the organization unit the grant was issued in, only
-// the assignments made in it count.
+// assignments, and the authorization the sign-in granted for the session only, dropping the ones they no
+// longer hold. With the organization unit the grant was issued in, only the assignments made in it count.
 func (h *refreshTokenGrantHandler) reauthorizeScopes(ctx context.Context, subjectEntity *providers.Entity,
 	resourceServerID string, scopes []string, authorizationDetails []providers.AuthorizationDetail,
-	ouID string, logger *log.Logger) ([]string, *model.ErrorResponse) {
+	ouID string, cacheEntry *attributecache.AttributeCache,
+	logger *log.Logger) ([]string, *model.ErrorResponse) {
 	// An unresolved subject (a mapped sub) would authorize nothing and strip every scope.
 	if len(scopes) == 0 || h.authzService == nil || subjectEntity == nil || subjectEntity.ID == "" {
 		return scopes, nil
@@ -764,6 +776,25 @@ func (h *refreshTokenGrantHandler) reauthorizeScopes(ctx context.Context, subjec
 		}
 	}
 
+	var roleIDs []string
+	var mappedPermissions []providers.AuthorizationTarget
+	if cacheEntry != nil && cacheEntry.SessionGrants != nil {
+		sessionGrants := cacheEntry.SessionGrants
+		// The ancestors are resolved now, so a group moved since sign-in counts its current parents.
+		sessionGroupIDs, err := tokenservice.ExpandMappedGroupAncestors(ctx, h.actorProvider, sessionGrants.GroupIDs)
+		if err != nil {
+			logger.Error(ctx, "Failed to resolve ancestors of a session group for refresh token subject",
+				log.MaskedString(log.LoggerKeyUserID, subject), log.Error(err))
+			return nil, &model.ErrorResponse{
+				Error:            constants.ErrorServerError,
+				ErrorDescription: "Failed to generate token",
+			}
+		}
+		groupIDs = utils.MergeUniqueStrings(groupIDs, sessionGroupIDs)
+		roleIDs = sessionGrants.RoleIDs
+		mappedPermissions = sessionGrants.Permissions
+	}
+
 	// The policy engine decides only the scopes; the granted authorization details are context.
 	var evaluationContext map[string]interface{}
 	if len(authorizationDetails) > 0 {
@@ -778,7 +809,7 @@ func (h *refreshTokenGrantHandler) reauthorizeScopes(ctx context.Context, subjec
 		evaluationContext = map[string]interface{}{providers.AccessEvaluationContextAuthorizationDetails: values}
 	}
 	evaluationsRequest := tokenservice.BuildAccessEvaluationsRequest(
-		subject, subjectEntity.Category.String(), groupIDs, nil, scopes, resourceServerID, evaluationContext)
+		subject, subjectEntity.Category.String(), groupIDs, roleIDs, scopes, resourceServerID, evaluationContext)
 	for i := range evaluationsRequest.Evaluations {
 		evaluationsRequest.Evaluations[i].OUID = ouID
 	}
@@ -794,6 +825,8 @@ func (h *refreshTokenGrantHandler) reauthorizeScopes(ctx context.Context, subjec
 	}
 
 	authorizedScopes := tokenservice.FilterAuthorizedScopes(scopes, authzResp.Evaluations)
+	authorizedScopes = idp.UnionMappedPermissionTargets(authorizedScopes, scopes, mappedPermissions,
+		resourceServerID)
 	if len(authorizedScopes) != len(scopes) {
 		logger.Debug(ctx, "Dropped permission scopes the subject is no longer authorized for",
 			log.MaskedString(log.LoggerKeyUserID, subject),

@@ -5,6 +5,7 @@ package client
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/thunder-id/thunderid/internal/notification/common"
 	"github.com/thunder-id/thunderid/internal/system/cmodels"
 	"github.com/thunder-id/thunderid/internal/system/config"
+	syshttp "github.com/thunder-id/thunderid/internal/system/http"
 	"github.com/thunder-id/thunderid/internal/system/outboundauth"
 )
 
@@ -76,7 +78,7 @@ func (suite *CustomClientTestSuite) getValidCustomSenderFORM() common.Notificati
 func (suite *CustomClientTestSuite) TestNewCustomClient_Success() {
 	sender := suite.getValidCustomSenderJSON()
 
-	client, err := newCustomClient(context.Background(), sender)
+	client, err := newCustomClient(context.Background(), sender, privateAllowed)
 
 	suite.NoError(err)
 	suite.NotNil(client)
@@ -85,7 +87,7 @@ func (suite *CustomClientTestSuite) TestNewCustomClient_Success() {
 
 func (suite *CustomClientTestSuite) TestGetName() {
 	sender := suite.getValidCustomSenderJSON()
-	client, _ := newCustomClient(context.Background(), sender)
+	client, _ := newCustomClient(context.Background(), sender, privateAllowed)
 
 	name := client.GetName()
 
@@ -94,7 +96,7 @@ func (suite *CustomClientTestSuite) TestGetName() {
 
 func (suite *CustomClientTestSuite) TestSendSMS_JSON_Success() {
 	sender := suite.getValidCustomSenderJSON()
-	client, _ := newCustomClient(context.Background(), sender)
+	client, _ := newCustomClient(context.Background(), sender, privateAllowed)
 
 	// Create a test server
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -134,7 +136,7 @@ func (suite *CustomClientTestSuite) TestSendSMSLegacyHTTPHeadersSuccess() {
 			sender.Properties[len(sender.Properties)-1] = createProperty(
 				"http_headers", "X-API-Key: legacy-key, X-Tenant: legacy-tenant", test.isSecret,
 			)
-			client, err := newCustomClient(context.Background(), sender)
+			client, err := newCustomClient(context.Background(), sender, privateAllowed)
 			suite.Require().NoError(err)
 
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -164,7 +166,7 @@ func (suite *CustomClientTestSuite) TestSendSMSStringHeadersAndAuthentication() 
 	})
 	suite.Require().NoError(err)
 	sender.Properties = append(sender.Properties, authProperties...)
-	client, err := newCustomClient(context.Background(), sender)
+	client, err := newCustomClient(context.Background(), sender, privateAllowed)
 	suite.Require().NoError(err)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		suite.Equal("campaign-1", r.Header.Get("X-Campaign"))
@@ -206,7 +208,7 @@ func (suite *CustomClientTestSuite) TestSendSMSBearerAndBasicAuthentication() {
 			authProperties, err := outboundauth.ToProperties(test.config)
 			suite.Require().NoError(err)
 			sender.Properties = append(sender.Properties, authProperties...)
-			client, err := newCustomClient(context.Background(), sender)
+			client, err := newCustomClient(context.Background(), sender, privateAllowed)
 			suite.Require().NoError(err)
 			client.(*CustomClient).url = server.URL
 			suite.NoError(client.Send(context.Background(), common.ChannelTypeSMS,
@@ -227,7 +229,7 @@ func (suite *CustomClientTestSuite) TestRejectsGeneralAuthorizationWithBearerOrB
 		authProperties, err := outboundauth.ToProperties(config)
 		suite.Require().NoError(err)
 		sender.Properties = append(sender.Properties, authProperties...)
-		_, err = newCustomClient(context.Background(), sender)
+		_, err = newCustomClient(context.Background(), sender, privateAllowed)
 		suite.ErrorContains(err, "also used for authentication")
 	}
 }
@@ -237,7 +239,7 @@ func (suite *CustomClientTestSuite) TestSendSMSLegacyHeadersAllowRemoteHTTP() {
 	sender.Properties[len(sender.Properties)-1] = createProperty(
 		"http_headers", "X-API-Key: legacy-key", false,
 	)
-	client, err := newCustomClient(context.Background(), sender)
+	client, err := newCustomClient(context.Background(), sender, privateAllowed)
 	suite.Require().NoError(err)
 	customClient := client.(*CustomClient)
 	customClient.url = "http://internal.example/send"
@@ -273,7 +275,7 @@ func (suite *CustomClientTestSuite) TestSendSMSLegacyHeadersFollowRedirect() {
 	sender.Properties[len(sender.Properties)-1] = createProperty(
 		common.CustomPropKeyHTTPHeaders, "X-Campaign: campaign-1", false,
 	)
-	client, err := newCustomClient(context.Background(), sender)
+	client, err := newCustomClient(context.Background(), sender, privateAllowed)
 	suite.Require().NoError(err)
 	client.(*CustomClient).url = redirect.URL
 
@@ -300,7 +302,7 @@ func (suite *CustomClientTestSuite) TestSendSMSAuthenticationDoesNotFollowRedire
 	})
 	suite.Require().NoError(err)
 	sender.Properties = append(sender.Properties, authProperties...)
-	client, err := newCustomClient(context.Background(), sender)
+	client, err := newCustomClient(context.Background(), sender, privateAllowed)
 	suite.Require().NoError(err)
 	client.(*CustomClient).url = redirect.URL
 
@@ -311,7 +313,7 @@ func (suite *CustomClientTestSuite) TestSendSMSAuthenticationDoesNotFollowRedire
 
 func (suite *CustomClientTestSuite) TestSendSMS_FORM_Success() {
 	sender := suite.getValidCustomSenderFORM()
-	client, _ := newCustomClient(context.Background(), sender)
+	client, _ := newCustomClient(context.Background(), sender, privateAllowed)
 
 	// Create a test server
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -339,9 +341,66 @@ func (suite *CustomClientTestSuite) TestSendSMS_FORM_Success() {
 	suite.NoError(err)
 }
 
+func (suite *CustomClientTestSuite) TestSendSMSRequestBody() {
+	for _, test := range []struct {
+		name        string
+		contentType string
+		body        string
+		expected    string
+	}{
+		{"JSON object template", "JSON", `{"to":"+15559876543","text":"Code 1234"}`,
+			`{"to":"+15559876543","text":"Code 1234"}`},
+		{"JSON array template", "JSON", `[{"to":"+15559876543"}]`, `[{"to":"+15559876543"}]`},
+		{"JSON plain-text template", "JSON", `Your code is: 1234. "Do not share it."`,
+			`{"message":"Your code is: 1234. \"Do not share it.\"","to":"+15559876543"}`},
+		{"JSON template that is a bare JSON value", "JSON", "1234",
+			`{"message":"1234","to":"+15559876543"}`},
+		{"JSON plain-text template starting with a bracket", "JSON", "[App] Your code is 1234",
+			`{"message":"[App] Your code is 1234","to":"+15559876543"}`},
+		{"FORM key-value template", "FORM", "to=+15559876543\nmessage=Code 1234",
+			"message=Code+1234&to=%2B15559876543"},
+		{"FORM plain-text template", "FORM", "Your code is: 1234.",
+			"message=Your+code+is%3A+1234.&to=%2B15559876543"},
+		{"FORM plain-text template with a link", "FORM", "Register: https://host/invite?id=1&token=2",
+			"message=Register%3A+https%3A%2F%2Fhost%2Finvite%3Fid%3D1%26token%3D2&to=%2B15559876543"},
+		{"FORM template with a field and a plain-text line", "FORM", "Code 1234.\nhttps://host/reset?token=abc",
+			"message=Code+1234.%0Ahttps%3A%2F%2Fhost%2Freset%3Ftoken%3Dabc&to=%2B15559876543"},
+		{"FORM JSON template", "FORM", `{"text":"code=1234"}`,
+			"message=%7B%22text%22%3A%22code%3D1234%22%7D&to=%2B15559876543"},
+	} {
+		suite.Run(test.name, func() {
+			var received string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				suite.NoError(err)
+				received = string(body)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			client, err := newCustomClient(context.Background(), common.NotificationSenderDTO{
+				Name:     "Test Custom",
+				Provider: common.NotificationProviderTypeCustom,
+				Properties: []cmodels.Property{
+					createProperty("url", server.URL, false),
+					createProperty("http_method", "POST", false),
+					createProperty("content_type", test.contentType, false),
+				},
+			}, privateAllowed)
+			suite.Require().NoError(err)
+
+			err = client.Send(context.Background(), common.ChannelTypeSMS,
+				common.MessageData{Recipient: "+15559876543", Body: test.body})
+
+			suite.Require().NoError(err)
+			suite.Equal(test.expected, received)
+		})
+	}
+}
+
 func (suite *CustomClientTestSuite) TestSendSMS_Error() {
 	sender := suite.getValidCustomSenderJSON()
-	client, _ := newCustomClient(context.Background(), sender)
+	client, _ := newCustomClient(context.Background(), sender, privateAllowed)
 
 	// Create a test server that returns an error
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -369,7 +428,7 @@ func (suite *CustomClientTestSuite) TestSendSMS_Error() {
 
 func (suite *CustomClientTestSuite) TestSendSMS_NetworkError() {
 	sender := suite.getValidCustomSenderJSON()
-	client, _ := newCustomClient(context.Background(), sender)
+	client, _ := newCustomClient(context.Background(), sender, privateAllowed)
 
 	// Use an invalid URL to force a network error
 	customClient := client.(*CustomClient)
@@ -395,7 +454,7 @@ func (suite *CustomClientTestSuite) TestSendSMS_UnsupportedContentType() {
 			createProperty("content_type", "XML", false),
 		},
 	}
-	client, _ := newCustomClient(context.Background(), sender)
+	client, _ := newCustomClient(context.Background(), sender, privateAllowed)
 
 	data := common.MessageData{
 		Recipient: "+15559876543",
@@ -412,7 +471,7 @@ func (suite *CustomClientTestSuite) TestNewCustomClient_WithUnknownProperty() {
 	sender := suite.getValidCustomSenderJSON()
 	sender.Properties = append(sender.Properties, createProperty("unknown_prop", "value", false))
 
-	client, err := newCustomClient(context.Background(), sender)
+	client, err := newCustomClient(context.Background(), sender, privateAllowed)
 
 	// Should succeed and just log a warning for unknown property
 	suite.NoError(err)
@@ -431,9 +490,46 @@ func (suite *CustomClientTestSuite) TestNewCustomClient_InvalidAPIKeyHeaders() {
 		},
 	}
 
-	client, err := newCustomClient(context.Background(), sender)
+	client, err := newCustomClient(context.Background(), sender, privateAllowed)
 
 	suite.Error(err)
 	suite.Nil(client)
 	suite.Contains(err.Error(), "failed to parse legacy HTTP headers")
+}
+
+// guardTestClient builds a custom client with clients, pointed at url.
+func (suite *CustomClientTestSuite) guardTestClient(clients syshttp.OutboundClientFactoryInterface,
+	url string) MessageClientInterface {
+	client, err := newCustomClient(context.Background(), common.NotificationSenderDTO{
+		Name:     "custom",
+		Provider: common.NotificationProviderTypeCustom,
+		Properties: []cmodels.Property{
+			createProperty(common.CustomPropKeyURL, url, false),
+			createProperty(common.CustomPropKeyHTTPMethod, "POST", false),
+			createProperty(common.CustomPropKeyContentType, "JSON", false),
+		},
+	}, clients)
+	suite.Require().NoError(err)
+	return client
+}
+
+func (suite *CustomClientTestSuite) TestSend_RefusesPrivateAddresses() {
+	for _, host := range privateTargets {
+		err := suite.guardTestClient(syshttp.Initialize(false), "http://"+host+":8080/sms").
+			Send(context.Background(), common.ChannelTypeSMS, testSMSMessage)
+		suite.ErrorIs(err, syshttp.ErrPrivateAddress, "reached %s", host)
+	}
+}
+
+func (suite *CustomClientTestSuite) TestSend_ReachesPrivateAddressesWhenAllowed() {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	for _, url := range loopbackURLs(server.URL) {
+		err := suite.guardTestClient(syshttp.Initialize(true), url).
+			Send(context.Background(), common.ChannelTypeSMS, testSMSMessage)
+		suite.NoError(err, url)
+	}
 }

@@ -1291,6 +1291,80 @@ func (_c *UserServiceInterfaceMock_GetUsersByPath_Call) RunAndReturn(run func(ct
 	return _c
 }
 
+// IsUserCredentialUnchangedSince provides a mock function for the type UserServiceInterfaceMock
+func (_mock *UserServiceInterfaceMock) IsUserCredentialUnchangedSince(ctx context.Context, userID string, marker string) (bool, *common.ServiceError) {
+	ret := _mock.Called(ctx, userID, marker)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsUserCredentialUnchangedSince")
+	}
+
+	var r0 bool
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (bool, *common.ServiceError)); ok {
+		return returnFunc(ctx, userID, marker)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) bool); ok {
+		r0 = returnFunc(ctx, userID, marker)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, userID, marker)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// UserServiceInterfaceMock_IsUserCredentialUnchangedSince_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsUserCredentialUnchangedSince'
+type UserServiceInterfaceMock_IsUserCredentialUnchangedSince_Call struct {
+	*mock.Call
+}
+
+// IsUserCredentialUnchangedSince is a helper method to define mock.On call
+//   - ctx context.Context
+//   - userID string
+//   - marker string
+func (_e *UserServiceInterfaceMock_Expecter) IsUserCredentialUnchangedSince(ctx any, userID any, marker any) *UserServiceInterfaceMock_IsUserCredentialUnchangedSince_Call {
+	return &UserServiceInterfaceMock_IsUserCredentialUnchangedSince_Call{Call: _e.mock.On("IsUserCredentialUnchangedSince", ctx, userID, marker)}
+}
+
+func (_c *UserServiceInterfaceMock_IsUserCredentialUnchangedSince_Call) Run(run func(ctx context.Context, userID string, marker string)) *UserServiceInterfaceMock_IsUserCredentialUnchangedSince_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *UserServiceInterfaceMock_IsUserCredentialUnchangedSince_Call) Return(b bool, serviceError *common.ServiceError) *UserServiceInterfaceMock_IsUserCredentialUnchangedSince_Call {
+	_c.Call.Return(b, serviceError)
+	return _c
+}
+
+func (_c *UserServiceInterfaceMock_IsUserCredentialUnchangedSince_Call) RunAndReturn(run func(ctx context.Context, userID string, marker string) (bool, *common.ServiceError)) *UserServiceInterfaceMock_IsUserCredentialUnchangedSince_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListSharingPolicies provides a mock function for the type UserServiceInterfaceMock
 func (_mock *UserServiceInterfaceMock) ListSharingPolicies(ctx context.Context, userID string, limit int, offset int) (sharing.PolicyList, *common.ServiceError) {
 	ret := _mock.Called(ctx, userID, limit, offset)
@@ -1367,6 +1441,80 @@ func (_c *UserServiceInterfaceMock_ListSharingPolicies_Call) Return(policyList s
 }
 
 func (_c *UserServiceInterfaceMock_ListSharingPolicies_Call) RunAndReturn(run func(ctx context.Context, userID string, limit int, offset int) (sharing.PolicyList, *common.ServiceError)) *UserServiceInterfaceMock_ListSharingPolicies_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// RemoveUserCredential provides a mock function for the type UserServiceInterfaceMock
+func (_mock *UserServiceInterfaceMock) RemoveUserCredential(ctx context.Context, userID string, credentialType string) (string, *common.ServiceError) {
+	ret := _mock.Called(ctx, userID, credentialType)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RemoveUserCredential")
+	}
+
+	var r0 string
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (string, *common.ServiceError)); ok {
+		return returnFunc(ctx, userID, credentialType)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) string); ok {
+		r0 = returnFunc(ctx, userID, credentialType)
+	} else {
+		r0 = ret.Get(0).(string)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, userID, credentialType)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// UserServiceInterfaceMock_RemoveUserCredential_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RemoveUserCredential'
+type UserServiceInterfaceMock_RemoveUserCredential_Call struct {
+	*mock.Call
+}
+
+// RemoveUserCredential is a helper method to define mock.On call
+//   - ctx context.Context
+//   - userID string
+//   - credentialType string
+func (_e *UserServiceInterfaceMock_Expecter) RemoveUserCredential(ctx any, userID any, credentialType any) *UserServiceInterfaceMock_RemoveUserCredential_Call {
+	return &UserServiceInterfaceMock_RemoveUserCredential_Call{Call: _e.mock.On("RemoveUserCredential", ctx, userID, credentialType)}
+}
+
+func (_c *UserServiceInterfaceMock_RemoveUserCredential_Call) Run(run func(ctx context.Context, userID string, credentialType string)) *UserServiceInterfaceMock_RemoveUserCredential_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *UserServiceInterfaceMock_RemoveUserCredential_Call) Return(s string, serviceError *common.ServiceError) *UserServiceInterfaceMock_RemoveUserCredential_Call {
+	_c.Call.Return(s, serviceError)
+	return _c
+}
+
+func (_c *UserServiceInterfaceMock_RemoveUserCredential_Call) RunAndReturn(run func(ctx context.Context, userID string, credentialType string) (string, *common.ServiceError)) *UserServiceInterfaceMock_RemoveUserCredential_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1541,6 +1689,135 @@ func (_c *UserServiceInterfaceMock_SetDependencyRegistry_Call) Return() *UserSer
 
 func (_c *UserServiceInterfaceMock_SetDependencyRegistry_Call) RunAndReturn(run func(r resourcedependency.Registry)) *UserServiceInterfaceMock_SetDependencyRegistry_Call {
 	_c.Run(run)
+	return _c
+}
+
+// UpdateSelfUserAttributes provides a mock function for the type UserServiceInterfaceMock
+func (_mock *UserServiceInterfaceMock) UpdateSelfUserAttributes(ctx context.Context, attributes json.RawMessage) (*providers.User, *common.ServiceError) {
+	ret := _mock.Called(ctx, attributes)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateSelfUserAttributes")
+	}
+
+	var r0 *providers.User
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, json.RawMessage) (*providers.User, *common.ServiceError)); ok {
+		return returnFunc(ctx, attributes)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, json.RawMessage) *providers.User); ok {
+		r0 = returnFunc(ctx, attributes)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*providers.User)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, json.RawMessage) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, attributes)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// UserServiceInterfaceMock_UpdateSelfUserAttributes_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateSelfUserAttributes'
+type UserServiceInterfaceMock_UpdateSelfUserAttributes_Call struct {
+	*mock.Call
+}
+
+// UpdateSelfUserAttributes is a helper method to define mock.On call
+//   - ctx context.Context
+//   - attributes json.RawMessage
+func (_e *UserServiceInterfaceMock_Expecter) UpdateSelfUserAttributes(ctx any, attributes any) *UserServiceInterfaceMock_UpdateSelfUserAttributes_Call {
+	return &UserServiceInterfaceMock_UpdateSelfUserAttributes_Call{Call: _e.mock.On("UpdateSelfUserAttributes", ctx, attributes)}
+}
+
+func (_c *UserServiceInterfaceMock_UpdateSelfUserAttributes_Call) Run(run func(ctx context.Context, attributes json.RawMessage)) *UserServiceInterfaceMock_UpdateSelfUserAttributes_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 json.RawMessage
+		if args[1] != nil {
+			arg1 = args[1].(json.RawMessage)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *UserServiceInterfaceMock_UpdateSelfUserAttributes_Call) Return(user1 *providers.User, serviceError *common.ServiceError) *UserServiceInterfaceMock_UpdateSelfUserAttributes_Call {
+	_c.Call.Return(user1, serviceError)
+	return _c
+}
+
+func (_c *UserServiceInterfaceMock_UpdateSelfUserAttributes_Call) RunAndReturn(run func(ctx context.Context, attributes json.RawMessage) (*providers.User, *common.ServiceError)) *UserServiceInterfaceMock_UpdateSelfUserAttributes_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// UpdateSelfUserCredential provides a mock function for the type UserServiceInterfaceMock
+func (_mock *UserServiceInterfaceMock) UpdateSelfUserCredential(ctx context.Context, request user.UpdateSelfUserCredentialRequest) *common.ServiceError {
+	ret := _mock.Called(ctx, request)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateSelfUserCredential")
+	}
+
+	var r0 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, user.UpdateSelfUserCredentialRequest) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, request)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*common.ServiceError)
+		}
+	}
+	return r0
+}
+
+// UserServiceInterfaceMock_UpdateSelfUserCredential_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateSelfUserCredential'
+type UserServiceInterfaceMock_UpdateSelfUserCredential_Call struct {
+	*mock.Call
+}
+
+// UpdateSelfUserCredential is a helper method to define mock.On call
+//   - ctx context.Context
+//   - request user.UpdateSelfUserCredentialRequest
+func (_e *UserServiceInterfaceMock_Expecter) UpdateSelfUserCredential(ctx any, request any) *UserServiceInterfaceMock_UpdateSelfUserCredential_Call {
+	return &UserServiceInterfaceMock_UpdateSelfUserCredential_Call{Call: _e.mock.On("UpdateSelfUserCredential", ctx, request)}
+}
+
+func (_c *UserServiceInterfaceMock_UpdateSelfUserCredential_Call) Run(run func(ctx context.Context, request user.UpdateSelfUserCredentialRequest)) *UserServiceInterfaceMock_UpdateSelfUserCredential_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 user.UpdateSelfUserCredentialRequest
+		if args[1] != nil {
+			arg1 = args[1].(user.UpdateSelfUserCredentialRequest)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *UserServiceInterfaceMock_UpdateSelfUserCredential_Call) Return(serviceError *common.ServiceError) *UserServiceInterfaceMock_UpdateSelfUserCredential_Call {
+	_c.Call.Return(serviceError)
+	return _c
+}
+
+func (_c *UserServiceInterfaceMock_UpdateSelfUserCredential_Call) RunAndReturn(run func(ctx context.Context, request user.UpdateSelfUserCredentialRequest) *common.ServiceError) *UserServiceInterfaceMock_UpdateSelfUserCredential_Call {
+	_c.Call.Return(run)
 	return _c
 }
 
@@ -1837,6 +2114,71 @@ func (_c *UserServiceInterfaceMock_UpdateUserCredentials_Call) Return(serviceErr
 }
 
 func (_c *UserServiceInterfaceMock_UpdateUserCredentials_Call) RunAndReturn(run func(ctx context.Context, userID string, credentials json.RawMessage) *common.ServiceError) *UserServiceInterfaceMock_UpdateUserCredentials_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ValidateRemoveUserCredential provides a mock function for the type UserServiceInterfaceMock
+func (_mock *UserServiceInterfaceMock) ValidateRemoveUserCredential(ctx context.Context, userID string, credentialType string) *common.ServiceError {
+	ret := _mock.Called(ctx, userID, credentialType)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ValidateRemoveUserCredential")
+	}
+
+	var r0 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, userID, credentialType)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*common.ServiceError)
+		}
+	}
+	return r0
+}
+
+// UserServiceInterfaceMock_ValidateRemoveUserCredential_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ValidateRemoveUserCredential'
+type UserServiceInterfaceMock_ValidateRemoveUserCredential_Call struct {
+	*mock.Call
+}
+
+// ValidateRemoveUserCredential is a helper method to define mock.On call
+//   - ctx context.Context
+//   - userID string
+//   - credentialType string
+func (_e *UserServiceInterfaceMock_Expecter) ValidateRemoveUserCredential(ctx any, userID any, credentialType any) *UserServiceInterfaceMock_ValidateRemoveUserCredential_Call {
+	return &UserServiceInterfaceMock_ValidateRemoveUserCredential_Call{Call: _e.mock.On("ValidateRemoveUserCredential", ctx, userID, credentialType)}
+}
+
+func (_c *UserServiceInterfaceMock_ValidateRemoveUserCredential_Call) Run(run func(ctx context.Context, userID string, credentialType string)) *UserServiceInterfaceMock_ValidateRemoveUserCredential_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *UserServiceInterfaceMock_ValidateRemoveUserCredential_Call) Return(serviceError *common.ServiceError) *UserServiceInterfaceMock_ValidateRemoveUserCredential_Call {
+	_c.Call.Return(serviceError)
+	return _c
+}
+
+func (_c *UserServiceInterfaceMock_ValidateRemoveUserCredential_Call) RunAndReturn(run func(ctx context.Context, userID string, credentialType string) *common.ServiceError) *UserServiceInterfaceMock_ValidateRemoveUserCredential_Call {
 	_c.Call.Return(run)
 	return _c
 }

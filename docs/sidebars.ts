@@ -515,6 +515,11 @@ const sidebars: SidebarsConfig = {
             },
             {
               type: 'doc',
+              id: 'guides/users/manage-sessions',
+              label: 'Manage Sessions',
+            },
+            {
+              type: 'doc',
               id: 'guides/users/user-types',
               label: 'User Types',
             },
@@ -828,6 +833,19 @@ const sidebars: SidebarsConfig = {
                   label: 'Claude',
                 },
               ],
+            },
+          ],
+        },
+        {
+          type: 'category',
+          label: 'Projects',
+          collapsed: true,
+          collapsible: true,
+          items: [
+            {
+              type: 'doc',
+              id: 'guides/projects/manage-projects',
+              label: 'Manage Projects',
             },
           ],
         },
@@ -1253,6 +1271,11 @@ const sidebars: SidebarsConfig = {
           type: 'doc',
           id: 'key-concepts/resource-sharing',
           label: 'Resource Sharing',
+        },
+        {
+          type: 'doc',
+          id: 'key-concepts/projects',
+          label: 'Projects',
         },
         {
           type: 'category',

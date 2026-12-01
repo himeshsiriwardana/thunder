@@ -33,6 +33,7 @@ Controls the <ProductName /> server's network settings and identity.
 | `server.hostname` | `localhost` | The hostname or IP address the server binds to |
 | `server.port` | `8090` | Port the server listens on |
 | `server.http_only` | `false` | If `true`, disables HTTPS and uses HTTP only (not recommended for production) |
+| `server.allow_private_addresses` | `false` | Whether calls to destinations an administrator configures may reach a private address, such as `localhost`, `10.0.0.5` or `169.254.169.254`. Turn it on for a local or single-host setup. See [Private Addresses](#private-addresses). |
 | `server.public_url` | _(derived from server hostname, port and protocol)_ | The public URL clients use to reach the server, if it differs from the bind address. Derived when unset. |
 | `server.timeouts.read_header_seconds` | `10` | Seconds the server waits to read a request's headers. Guards against clients that send headers slowly to hold connections open. |
 | `server.timeouts.write_seconds` | `10` | Seconds a request may take from the end of its headers until its response is written. A request still running at that point loses its connection, though the server finishes the work. It applies to every route except those with a timeout of their own, so it can stay short: applying and reverting a version (`gateway.apply_timeout_seconds`), the import (`import.timeout_seconds`), and the MCP server (`/mcp`), which gets the longer of the two because a tool can run either. |
@@ -98,6 +99,21 @@ Keep the ranges as narrow as possible. A range such as `172.16.0.0/12` covers ev
 **CDN headers:** `cf-connecting-ip` and `true-client-ip` are only safe when the origin accepts traffic only from the CDN. Otherwise, use `x-forwarded-for` with the CDN's ranges listed.
 
 The client IP is for display and logging. Do not rely on it for security decisions.
+
+### Private Addresses
+
+By default, <ProductName /> refuses calls to a destination an administrator configures when its host is, or resolves to, one of these addresses:
+
+- Loopback (`localhost`, `127.0.0.1`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`, including instance metadata services) and private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`)
+- The shared address space `100.64.0.0/10`
+- Unspecified (`0.0.0.0`, `::`), multicast, reserved and broadcast addresses
+- An IPv6 NAT64 or 6to4 address that embeds one of the above, such as `64:ff9b::a9fe:a9fe`
+
+This covers federated identity providers (token, userinfo, JWKS and GitHub user email endpoints), notification providers (SMS gateways, Twilio, Vonage and SMTP hosts), HTTP request and extension steps in flows, AuthZEN policy decision points, authorization details processors, and back-channel logout URIs. The check runs on the address actually connected to, and on every redirect, so a hostname that later resolves elsewhere cannot get around it.
+
+Set `server.allow_private_addresses: true` in `deployment.yaml` and restart the server when these destinations run on such addresses. The quickstart pack turns it on, since everything it runs is on one host. Turning it on applies to every destination above at once, including back-channel logout URIs that dynamic client registration accepts.
+
+Destinations a client names, such as Client ID Metadata Documents and the JWKS URIs client assertions are verified against or tokens are encrypted to, are always refused these addresses. The trusted issuer's JWKS URL and user lookup, which the deployment configuration sets, are never refused. Gateways have their own setting, `gateway.allow_private_addresses`.
 
 ## Gate Client Configuration
 
@@ -425,7 +441,7 @@ Stores SSO sessions, revoked tokens, consent records, and account access state (
 | `cache.disabled` | `false` | If `true`, disables caching entirely |
 | `cache.type` | `inmemory` | Cache type (`inmemory` or `redis`). When `cache.type` is `redis`, <ProductName /> does not use the periodic cleanup routine. |
 | `cache.size` | `1000` | Maximum number of cache entries |
-| `cache.ttl` | `3600` | Default time-to-live for cache entries in seconds |
+| `cache.ttl` | `3600` | Default time-to-live for cache entries in seconds. `ServerConfigByNameCache` does not use it: see [Cache Property Overrides](#cache-property-overrides) |
 | `cache.eviction_policy` | `LRU` | Cache eviction policy (`LRU` - Least Recently Used) |
 | `cache.cleanup_interval` | `300` | In-memory only. Interval in seconds to clean up expired entries. Not used when `cache.type` is `redis`. |
 | `cache.properties[]` | `[]` | Per-cache overrides for `name`, `disabled`, `size`, `ttl`, and `eviction_policy` |
@@ -461,7 +477,7 @@ Each item in `cache.properties` supports these fields:
 | `ttl` | No | Time-to-live for that cache in seconds. |
 | `eviction_policy` | No | Eviction policy for that cache. Supported values are `LRU` and `LFU`. This setting applies to in-memory caches only. |
 
-If you omit a field in a `cache.properties` entry, <ProductName /> falls back to the corresponding global `cache.*` setting.
+If you omit a field in a `cache.properties` entry, <ProductName /> falls back to the corresponding global `cache.*` setting. The one exception is the `ttl` of `ServerConfigByNameCache`, described below.
 
 That means you can override only the fields you need. <ProductName /> continues to use the global cache settings for any fields you leave unset.
 
@@ -478,6 +494,8 @@ That means you can override only the fields you need. <ProductName /> continues 
 - `EntityTypeByHandleCache`
 - `FlowGraphCache`
 - `ServerConfigByNameCache`
+
+`ServerConfigByNameCache` keeps an entry for 30 seconds unless a `cache.properties` entry sets its `ttl`, so a runtime server configuration change reaches every node within that time. The global `cache.ttl` does not apply to it.
 
 :::note
 `FlowGraphCache` is always in-memory. It caches process-local flow graph Go objects during flow execution, not shared system-level cache data.
@@ -626,6 +644,24 @@ flow:
 
 For the complete list of built-in executor names and configuration details, see [Executor Details and Configuration](../../guides/flows/advanced-configurations#executor-details-and-configuration).
 
+## Session Configuration
+
+Controls which sign-ins record a [session](../../key-concepts/authentication/sessions), and the limits the SSO session timeouts must respect. The timeouts themselves are runtime settings in the `session` server-config section. See [Configure Session Lifetime](../../guides/flows/single-sign-on#configure-session-lifetime).
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `session.tracking.enabled` | `true` | If `true`, a sign-in through a flow without the session nodes records a [direct session](../../key-concepts/authentication/sessions#sign-ins-without-sso). If `false`, such a sign-in records no session, so it cannot be listed or ended, and its tokens carry no `sid` claim. A flow with the session nodes still records its SSO session, so SSO is not affected. The setting applies to new sign-ins: sessions recorded earlier keep working until they end |
+| `session.activity_refresh_interval_seconds` | `60` | The shortest time, in seconds, between two writes of an SSO session's activity. Reusing a session within this time of the last write skips the write that moves its idle deadline. The idle timeout in the `session` section must be longer than this value. |
+| `session.max_idle_timeout_seconds` | `2592000` | The longest idle timeout, in seconds, that the `session` section may set (30 days by default). A longer one is rejected with `SCF-1003`. A stored timeout longer than a maximum you lower later applies as the maximum. |
+| `session.max_absolute_timeout_seconds` | `31536000` | The longest absolute timeout, in seconds, that the `session` section may set (365 days by default). A longer one is rejected with `SCF-1003`. A stored timeout longer than a maximum you lower later applies as the maximum. |
+
+**Example:**
+```yaml
+session:
+  tracking:
+    enabled: false
+```
+
 ## User Configuration
 
 User management settings.
@@ -633,6 +669,7 @@ User management settings.
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `user.indexed_attributes` | `["username", "email", "mobile_number", "sub"]` | User attributes that are indexed for fast `lookups` |
+| `user.self_service.max_authentication_age_seconds` | `180` | How long, in seconds, a sign-in stays recent enough for a self-service change that proves no current credential: setting a credential the user does not hold yet, changing an attribute of type `email` or `mobile`, or setting a personal agent's credentials. `0` or a negative value turns the check off. See [Let Users Change Their Own Account](../../guides/users/manage-users#let-users-change-their-own-account). |
 
 An indexed attribute's value can be a single scalar value or a list of scalar values. A list indexes each scalar element separately, so a user can be looked up by any one of them. Non-scalar elements in the list (for example, a nested object) are skipped and are not indexed. For example, a user with `email` set to `["primary@example.com", "secondary@example.com"]` can be identified, searched, or filtered by either address.
 
@@ -653,6 +690,18 @@ Controls declarative configuration support.
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `declarative_resources.enabled` | `false` | If `true`, enables declarative resource configuration |
+
+### Store Modes
+
+Each resource type sets its own store mode in `<type>.store`, for example `group.store` and `role.store`.
+
+| Mode | Behavior |
+|------|----------|
+| `mutable` | Resources live in the database and are managed through the Console or API. |
+| `declarative` | Resources come only from declarative files and are read-only. Nothing is written to the database, including group and role memberships. |
+| `composite` | Declarative resources can't be changed or removed, and database resources are managed through the Console or API. Memberships added through the Console or API are stored in the database for both kinds of group or role, so they stay writable. Memberships a declaration file lists are fixed and can't be removed. |
+
+If `group.store` or `role.store` isn't set, that type behaves as `declarative` when `declarative_resources.enabled` is `true`, and as `mutable` otherwise.
 
 ### Resource Loading Precedence
 
@@ -945,6 +994,8 @@ Cryptographic settings for encryption and signing.
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `crypto.password_hashing.sha256.salt_size` | `16` | Salt size in bytes |
+
+<ProductName /> stores the algorithm and parameters with each hashed credential. If you change the algorithm or its parameters, <ProductName /> uses the new settings only for credentials created or updated afterward. Existing credentials keep verifying with the settings they were hashed with.
 
 ### Signing Keys
 
@@ -1239,7 +1290,7 @@ Set it in either of these ways:
   ```
 
 :::note
-A declarative default takes precedence and locks the setting: while `defaultResourceServer.yaml` sets a value, runtime `PUT /server-config/defaultResourceServer` requests are rejected. Remove the declarative value to manage the default at runtime.
+A declarative default takes precedence and locks the setting: while `defaultResourceServer.yaml` sets a value, runtime `PUT /server-config/defaultResourceServer` requests are rejected with `SCF-1007`. Remove the declarative value to manage the default at runtime.
 :::
 
 ## Flow Defaults
@@ -1254,13 +1305,15 @@ Flow configuration uses the following fields. `selfFlow` uses only `expirySecond
 | `<type>.expirySeconds` | How long (in seconds) a started flow context remains valid before it expires. Must be a positive integer. |
 | `defaultReturnUrl` | Where the sign-in page sends the user when it has no flow to continue and no application URL to return to, such as a bookmarked sign-in page. Must be an absolute `http` or `https` URL without credentials, otherwise the update is rejected with `SCF-1003`. It can't be the sign-in page itself, which ignores such a URL to avoid a redirect loop. When no value is in effect, the page asks the user to return to the application. A writable value overrides the one in `flow.yaml`, so clearing the writable value keeps a `flow.yaml` value in effect. |
 
-Flow configuration keys include `authFlow`, `registrationFlow`, `userOnboardingFlow`, `recoveryFlow`, `signOutFlow`, `selfFlow`, `adminInitiatedFlow`, `agentOnboardingFlow`, and `adminAttributeVerificationFlow`.
+Flow configuration keys include `authFlow`, `registrationFlow`, `userOnboardingFlow`, `recoveryFlow`, `signOutFlow`, `selfFlow`, `adminInitiatedFlow`, `agentOnboardingFlow`, `adminAttributeVerificationFlow`, and `adminUserCredentialResetFlow`.
 
 `selfFlow` sets the execution expiry of every `SELF` flow, 30 minutes by default. It has no `defaultHandle`: each start request names its flow by `handle`, such as the shipped `default-self-attribute-verification-flow` or the handle of a custom `SELF` flow. A start without a `handle`, or with one that names no `SELF` flow, is refused before any node runs.
 
-`adminInitiatedFlow` sets the execution expiry of every `ADMIN_INITIATED` flow, 24 hours by default, which is how long the user has to finish the flow from the link it sends. Like `selfFlow`, it has no `defaultHandle`: each start request names its flow by `handle`, such as the shipped `default-admin-attribute-verification-flow`.
+`adminInitiatedFlow` sets the execution expiry of every `ADMIN_INITIATED` flow, 6 hours by default, which is how long the user has to finish the flow from the link it sends. Like `selfFlow`, it has no `defaultHandle`: each start request names its flow by `handle`, such as the shipped `default-admin-attribute-verification-flow`.
 
 `adminAttributeVerificationFlow.defaultHandle` names the `ADMIN_INITIATED` flow the Console starts when an administrator sends a user a verification link. Bootstrap sets it to `default-admin-attribute-verification-flow`. Set it to any saved `ADMIN_INITIATED` flow to send links through a custom flow; a handle that names no such flow is refused. With no handle set, the Console does not offer the action. See [Email Address and Mobile Number Verification](../../guides/users/manage-users#email-address-and-mobile-number-verification).
+
+`adminUserCredentialResetFlow.defaultHandle` names the `ADMIN_INITIATED` flow the Console starts when an administrator sends a user a credential reset link. Bootstrap sets it to `default-admin-user-credential-reset-flow`. Set it to any saved `ADMIN_INITIATED` flow to reset credentials through a custom flow; a handle that names no such flow is refused. With no handle set, the Console reset dialog does not offer the link. See [Ask a User to Reset a Credential](../../guides/users/manage-users#ask-a-user-to-reset-a-credential).
 
 `agentOnboardingFlow.defaultHandle` selects the Administration flow used when creating an agent in the Console. Bootstrap sets it to `default-agent-onboarding-flow`, which creates agents using their own identity. Set it to any saved agent onboarding Administration flow, including a custom flow, using the runtime API described below. For OBO creation, that flow collects delegation inputs and sets `delegated` through the Provisioning node or an administrator's selection. This Console action reads the server setting directly; it does not use the application and organization-unit fallback below. Direct `POST /agents` requests do not run the onboarding flow. See [Configure agent onboarding](../../guides/agents/manage-agents#configure-agent-onboarding).
 
@@ -1346,7 +1399,7 @@ Set it in either of these ways:
   ```
 
 :::note
-A declarative sender takes precedence and locks the setting: while `notification.yaml` names a sender, runtime `PUT /server-config/notification` requests are rejected. Remove the declarative value to manage the sender at runtime.
+A declarative sender takes precedence and locks the setting: while `notification.yaml` names a sender, runtime `PUT /server-config/notification` requests are rejected with `SCF-1007`. Remove the declarative value to manage the sender at runtime.
 :::
 
 ## Deploy Pipeline and Auto Apply
@@ -1416,7 +1469,7 @@ An auto apply is refused like any other apply, for example when the gateway lack
 The section is read on every capture. The node that takes the update applies it at once. With the default in-memory [cache](#cache-configuration), another node sees it once its cached copy of the section expires.
 
 :::note
-A declarative value takes precedence and locks the setting: while `gateway.yaml` sets `autoApply`, runtime `PUT /server-config/gateway` requests are rejected. Remove the declarative value to manage it at runtime.
+A declarative value takes precedence and locks the setting: while `gateway.yaml` sets `autoApply`, runtime `PUT /server-config/gateway` requests are rejected with `SCF-1007`. Remove the declarative value to manage it at runtime.
 :::
 
 ## Account Access
@@ -1477,12 +1530,12 @@ account_access:
 The effective policy is built from layers. The section is read each time it is needed, so a runtime update applies without a restart; a change to the base or to a declarative file applies after a restart:
 
 1. The base: the `account_access` block from `default.json` and `deployment.yaml`.
-2. A declarative document, when one exists, is laid over the base field by field. It locks the section: runtime writes are rejected until the declarative value is removed.
+2. A declarative document, when one exists, is laid over the base field by field. It locks the section: runtime writes are rejected with `SCF-1007` until the declarative value is removed.
 3. Otherwise the runtime value is laid over the base field by field.
 
 Within a category, a non-empty `lockDurationsSeconds` replaces the lower one. If the section cannot be read, the base applies.
 
-The node that receives a runtime update applies it immediately. With the default in-memory cache, other nodes keep their cached copy of the section until it expires, after `cache.ttl` (one hour by default). To apply updates on every node sooner, use the Redis cache, or set a shorter `ttl` for `ServerConfigByNameCache` in `cache.properties`. See [Cache Configuration](#cache-configuration).
+The node that receives a runtime update applies it immediately. With the default in-memory cache, other nodes keep their cached copy of the section until it expires, after 30 seconds unless `cache.properties` sets a `ttl` for `ServerConfigByNameCache`. To apply updates on every node at once, use the Redis cache. See [Cache Configuration](#cache-configuration).
 
 ### Configure the Policy
 
@@ -1555,7 +1608,8 @@ An invalid value is rejected with HTTP 400 and `SCF-1003` ("Invalid server confi
 - A negative `threshold` or seconds value, and a seconds value above the maximum.
 - A negative `maxConsecutiveFailures`, or one above `0` and below the policy's `threshold`.
 - An enabled policy, after it is laid over the base, that cannot form a lock: it needs a `threshold` of at least `1`, a `failureWindowSeconds`, and a non-empty `lockDurationsSeconds`. Set `enabled: false` to switch the policy off.
-- Any write while a declarative `accountAccess` document exists.
+
+A write while a declarative `accountAccess` document exists is refused with HTTP 403 and `SCF-1007`, since the document locks the section.
 
 The same rules check the base on its own at startup. An enabled policy in the `account_access` block of `default.json` and `deployment.yaml` must have its `threshold`, `failure_window_seconds`, and `lock_durations_seconds` without any later layer. An invalid base stops the server from starting.
 

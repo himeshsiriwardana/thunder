@@ -585,6 +585,34 @@ var (
 				"assignments in this organization unit instead",
 		},
 	}
+	// ErrorPersonalAgentNotAssignable is the error returned when a personal agent is assigned a role.
+	ErrorPersonalAgentNotAssignable = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "ROL-1046",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.roleservice.personal_agent_not_assignable",
+			DefaultValue: "Personal agent cannot be assigned roles",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.roleservice.personal_agent_not_assignable_description",
+			DefaultValue: "A personal agent acts only on behalf of its owner, so it cannot be assigned roles",
+		},
+	}
+	// errorResourceServerNotAvailableInOU is returned when a role names permissions of a resource server its
+	// organization unit may not use.
+	errorResourceServerNotAvailableInOU = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "ROL-1047",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.roleservice.resource_server_not_available_in_ou",
+			DefaultValue: "Resource server not available in the organization unit",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.roleservice.resource_server_not_available_in_ou_description",
+			DefaultValue: "A role can hold permissions only of resource servers its organization unit owns or " +
+				"has shared with it",
+		},
+	}
 )
 
 // Internal error constants for role management operations.

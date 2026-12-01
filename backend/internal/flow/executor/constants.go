@@ -9,16 +9,7 @@ import (
 	"github.com/thunder-id/thunderid/internal/entitytype"
 	"github.com/thunder-id/thunderid/internal/flow/common"
 	"github.com/thunder-id/thunderid/internal/flow/executormeta"
-	oauth2const "github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 )
-
-// tokenMetadataClaims are token fields that describe the token rather than the user, so they are never
-// kept as claims.
-var tokenMetadataClaims = []string{
-	oauth2const.ClaimAud, oauth2const.ClaimExp, oauth2const.ClaimIat, oauth2const.ClaimNbf,
-	oauth2const.ClaimIss, oauth2const.ClaimJTI, oauth2const.ClaimAtHash, oauth2const.ClaimCHash,
-	oauth2const.ClaimAzp, oauth2const.ClaimNonce,
-}
 
 // Executor name constants. The values live in executormeta, which carries no runtime dependency,
 // so flow validation can name an executor without linking the executor itself. These aliases keep
@@ -97,6 +88,9 @@ const (
 	ExecutorModeClientRemoval        = executormeta.ExecutorModeClientRemoval
 	ExecutorModeClientSecretRotation = executormeta.ExecutorModeClientSecretRotation
 	ExecutorModeCredentialUpdate     = executormeta.ExecutorModeCredentialUpdate
+	ExecutorModeEntityUnshare        = executormeta.ExecutorModeEntityUnshare
+	ExecutorModeRoleUnshare          = executormeta.ExecutorModeRoleUnshare
+	ExecutorModeMandateRemoval       = executormeta.ExecutorModeMandateRemoval
 
 	ExecutorModeUnlock    = executormeta.ExecutorModeUnlock
 	ExecutorModeSuspend   = executormeta.ExecutorModeSuspend
@@ -106,6 +100,9 @@ const (
 	ExecutorModeShare    = executormeta.ExecutorModeShare
 	ExecutorModePrepare  = executormeta.ExecutorModePrepare
 	ExecutorModeRecord   = executormeta.ExecutorModeRecord
+
+	ExecutorModeSet        = executormeta.ExecutorModeSet
+	ExecutorModeInvalidate = executormeta.ExecutorModeInvalidate
 )
 
 // defaultProvisioningCategory is the entity default category a provisioning node works on when no
@@ -130,6 +127,7 @@ const (
 	userInputState = "state"
 
 	userInputVerificationAttribute = "attribute"
+	userInputCredential            = "credential"
 
 	userInputOuName            = "ouName"
 	userInputOuHandle          = "ouHandle"
@@ -153,6 +151,10 @@ const (
 	revocationInputResourceServer = "targetResourceServerId"
 	revocationInputResource       = "targetResourceId"
 	revocationInputAction         = "targetActionId"
+	// revocationInputOU names the organization unit a resource was unshared from.
+	revocationInputOU = "targetOuId"
+	// revocationInputOUs lists, as a JSON array, the organization units an entity was unshared from.
+	revocationInputOUs = "targetOuIds"
 	// revocationInputRemovedHolders lists, as a JSON array, the entities whose access the committed change
 	// removed. Only a system post flow reads it.
 	revocationInputRemovedHolders = "removedHolderIds"
@@ -223,8 +225,6 @@ const (
 
 // Executor property keys
 const (
-	propertyKeySeedGroupsFromMapping = "seedGroupsFromMapping"
-	propertyKeySeedRolesFromMapping  = "seedRolesFromMapping"
 	// propertyKeyDelegated sets whether a provisioned agent acts on behalf of a signed-in user when the
 	// flow does not collect the choice itself. A value the flow collects takes precedence. It applies
 	// to the agent category only.
@@ -261,6 +261,9 @@ const (
 	// the Deny button or by letting the prompt time out. This applies even when every prompted
 	// element is optional.
 	propertyKeyConsentFailOnDeny = "failOnDeny"
+	// propertyKeyConsentPromptValidityPeriod, when set to boolean true on a consent node, lets the user choose
+	// how long their consent lasts, up to the validity period set on the application or agent.
+	propertyKeyConsentPromptValidityPeriod = "promptValidityPeriod"
 	// propertyKeyGenerateOUHandle, when set to boolean true on an OU creation node, makes the executor
 	// generate the organization unit handle from the name when the handle is not provided.
 	propertyKeyGenerateOUHandle = "generateOuHandle"

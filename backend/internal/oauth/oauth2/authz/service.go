@@ -757,6 +757,8 @@ func (as *authorizeService) startAuthorizationFlow(
 	}
 
 	// Initiate flow with OAuth context.
+	attrCacheTTL := tokenservice.ResolveUserAttributesCacheTTL(
+		as.cfg, app, as.cfg.OAuth.AuthorizationCode.ValidityPeriod)
 	runtimeData := map[string]string{
 		flowcm.RuntimeKeyClientID:                      oauthParams.ClientID,
 		flowcm.RuntimeKeyRequestedPermissions:          utils.StringifyStringArray(oauthParams.PermissionScopes, " "),
@@ -764,7 +766,7 @@ func (as *authorizeService) startAuthorizationFlow(
 		flowcm.RuntimeKeyRequiredEssentialAttributes:   essentialAttributes,
 		flowcm.RuntimeKeyRequiredOptionalAttributes:    optionalAttributes,
 		flowcm.RuntimeKeyRequiredLocales:               oauthParams.ClaimsLocales,
-		flowcm.RuntimeKeyUserAttributesCacheTTLSeconds: fmt.Sprintf("%d", as.resolveUserAttributesCacheTTL(app)),
+		flowcm.RuntimeKeyUserAttributesCacheTTLSeconds: fmt.Sprintf("%d", attrCacheTTL),
 		flowcm.RuntimeKeyAuthorizationRequestID:        identifier,
 	}
 	if effectiveAcrValues != "" {
@@ -1368,6 +1370,8 @@ func decodeAttributesFromAssertion(assertion string) (assertionClaims, time.Time
 		subjectID:        base.SubjectID,
 		attributeCacheID: base.AttributeCacheID,
 		completedACR:     base.CompletedACR,
+		sessionID:        base.SessionID,
+		tokenFamilyID:    base.TokenFamilyID,
 	}
 
 	if v, ok := payload[oauth2const.ClaimAuthorizedPermissions].(string); ok {
@@ -1380,14 +1384,6 @@ func decodeAttributesFromAssertion(assertion string) (assertionClaims, time.Time
 
 	if v, ok := payload[oauth2const.ClaimExp].(float64); ok {
 		claims.expiresAt = time.Unix(int64(v), 0)
-	}
-
-	if v, ok := payload[oauth2const.ClaimTokenFamilyID].(string); ok {
-		claims.tokenFamilyID = v
-	}
-
-	if v, ok := payload[oauth2const.ClaimSessionID].(string); ok {
-		claims.sessionID = v
 	}
 
 	if v, ok := payload[oauth2const.ClaimCorrelationID].(string); ok {
@@ -1470,16 +1466,10 @@ func createAuthorizationCode(
 		return AuthorizationCode{}, errors.New("failed to generate UUID")
 	}
 
-	// Fall back to minting the token family id here when the login flow did not (a flow without an SSO
-	// SessionExecutor node never mints one). Every authorization code then anchors a revocable family,
-	// so grant-scoped revocation works regardless of whether SSO was enabled. SSO flows already carry
-	// the tfid minted at the session node, so this preserves their session-participant linkage.
-	tokenFamilyID := claims.tokenFamilyID
-	if tokenFamilyID == "" {
-		tokenFamilyID, err = utils.GenerateUUIDv7()
-		if err != nil {
-			return AuthorizationCode{}, errors.New("failed to generate token family id")
-		}
+	binding, err := tokenservice.ResolveBinding(providers.GrantTypeAuthorizationCode,
+		tokenservice.SessionBinding{SessionID: claims.sessionID, TokenFamilyID: claims.tokenFamilyID})
+	if err != nil {
+		return AuthorizationCode{}, err
 	}
 
 	code, err := oauth2utils.GenerateAuthorizationCode()
@@ -1508,11 +1498,11 @@ func createAuthorizationCode(
 		Nonce:               authRequestCtx.OAuthParameters.Nonce,
 		CompletedACR:        claims.completedACR,
 		DPoPJkt:             authRequestCtx.OAuthParameters.DPoPJkt,
-		TokenFamilyID:       tokenFamilyID,
+		TokenFamilyID:       binding.TokenFamilyID,
 		CorrelationID:       claims.correlationID,
 		SubjectID:           claims.subjectID,
 		SubjectCategory:     claims.subjectCategory,
-		SessionID:           claims.sessionID,
+		SessionID:           binding.SessionID,
 	}, nil
 }
 
@@ -1688,25 +1678,6 @@ func validateSubClaimConstraint(claimsRequest *oauth2model.ClaimsRequest, actual
 	}
 
 	return nil
-}
-
-// resolveUserAttributesCacheTTL determines the TTL for caching user attributes based on the
-// token validity configuration. The largest of the access and refresh token (if allowed) validity
-// periods is taken as the base, then the authorization code validity period is added to cover
-// the window between code issuance and token exchange.
-// A fixed buffer of attributeCacheTTLBufferSeconds is added to cover the window between
-// authentication completion and token issuance.
-func (as *authorizeService) resolveUserAttributesCacheTTL(app *providers.OAuthClient) int64 {
-	maxTTL := tokenservice.ResolveTokenConfig(
-		as.cfg, app, tokenservice.TokenTypeAccess, app.UserAccessTokenConfig().ValidityPeriodOrZero()).ValidityPeriod
-	if app.IsAllowedGrantType(providers.GrantTypeRefreshToken) {
-		refreshTTL := tokenservice.ResolveTokenConfig(as.cfg, app, tokenservice.TokenTypeRefresh, 0).ValidityPeriod
-		if refreshTTL > maxTTL {
-			maxTTL = refreshTTL
-		}
-	}
-	authCodeTTL := as.cfg.OAuth.AuthorizationCode.ValidityPeriod
-	return maxTTL + authCodeTTL + oauth2const.AttributeCacheTTLBufferSeconds
 }
 
 // addMetadataDocumentClientHosts adds the client ID host and the redirect URI host of a client registered

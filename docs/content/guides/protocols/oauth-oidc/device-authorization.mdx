@@ -60,7 +60,7 @@ sequenceDiagram
 | Authentication and consent | The Device Grant flow calls the application's configured Authentication flow. That flow controls sign-in and whether consent is shown. |
 | Default request lifetime | 600 seconds. |
 | Default polling interval | 5 seconds. |
-| Polling responses | `authorization_pending` while approval is in progress; on an early poll, <ProductName /> returns `slow_down` and adds five seconds to the request's stored minimum polling interval; terminal errors for denied, expired, failed, or consumed requests |
+| Polling responses | `authorization_pending` while approval is in progress; on an early poll, <ProductName /> returns `slow_down` and adds five seconds to the request's stored minimum polling interval; terminal errors for denied, expired, failed, or consumed requests; `invalid_grant` when <ProductName /> refuses to issue the tokens, for example because the user was suspended after approving |
 | Token response | An access token after approval, an ID token when `openid` is authorized, and a refresh token when the application allows the `refresh_token` grant. |
 
 ## Configure the Device Grant Flow
@@ -82,6 +82,8 @@ Before configuring an application, ensure the deployment serves Device Code. If 
 5. Save the application.
 
 The Authentication flow determines whether the user sees a consent page. The device client uses the application's OAuth client credentials when requesting and polling for tokens.
+
+If the application is shared with other organization units, the Authentication flow that the Device Grant flow calls must decide which organization unit the user signs in to, because a device authorization request cannot name one. The default Authentication flows have no **Resolve OU** node, so add one after the step that signs the user in, as described in [Decide the Organization Unit After Sign-In](../../organization-units/sign-in-to-organization-units.mdx#decide-the-organization-unit-after-sign-in). A sign-in that does not decide its organization unit is refused with `FET-1124`.
 
 ## Run the Flow
 
@@ -124,6 +126,10 @@ curl -X POST "https://{{productSlug}}.example.com/oauth2/token" \
 ```
 
 After the user approves, the response contains an access token and may also contain an ID token when the request included the `openid` scope and a refresh token when the application allows the `refresh_token` grant. Stop polling after a token response or terminal error.
+
+The tokens are bound to the session the user signed in with to approve the request, so ending that session revokes them, as it does for any other sign-in. A sign-in that recorded no session, for example with session tracking off, has no session to end, and its tokens get a token family of their own instead. See [Sessions and Single Sign-On](../../../../key-concepts/authentication/sessions) and [Where `tfid` Comes From](../token-revocation#where-tfid-comes-from).
+
+The access token includes the user attributes configured for it. The ID token includes configured attributes released by the granted scopes. If the Authentication flow includes a Consent step, both tokens include only the attributes the user approved. When the access token includes `ouId`, the claim names the organization unit the sign-in decided: the application's own for an application that is not shared, or the one the **Resolve OU** node chose for a shared application. See [Configure an application](#configure-an-application).
 
 ## Related Guides
 
