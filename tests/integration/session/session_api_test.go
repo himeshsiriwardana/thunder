@@ -42,9 +42,22 @@ const (
 	// nativeClientID is an app-native application on a flow without a session step.
 	nativeClientID = "session_api_native_client"
 
+	// ouRevokeClientID is an application shared into a child organization unit, for the revocation tests.
+	ouRevokeClientID = "session_api_ou_revoke_client"
+
+	// delegateClientID is an application that exchanges a user's token for a delegated one.
+	delegateClientID = "session_api_delegate_client"
+
+	// agentClientID is a delegated agent on the suite's flow, which signs a user in with its own OAuth client.
+	agentClientID     = "session_api_agent_client"
+	agentClientSecret = "session_api_agent_secret" //nolint:gosec // test credential
+	agentName         = "SessionAPITestAgent"
+	agentLogoURL      = "https://localhost:3000/agent-logo.png"
+
 	deviceSSOScope     = "openid device_sso"
 	tokenExchangeGrant = "urn:ietf:params:oauth:grant-type:token-exchange"
 	jwtTokenType       = "urn:ietf:params:oauth:token-type:jwt"
+	accessTokenType    = "urn:ietf:params:oauth:token-type:access_token"
 )
 
 var (
@@ -264,8 +277,8 @@ func (ts *SessionAPITestSuite) TestAdminListsUserSessions() {
 	ts.Require().Len(list.Sessions, 1)
 	got := list.Sessions[0]
 	ts.Equal("SSO", got.Type, "a sign-in through the session step records an SSO session")
-	ts.Equal(userID, got.UserID)
-	ts.Equal("session_api_admin_user", got.UserDisplayName, "the user's display attribute is resolved")
+	ts.Equal(userID, got.SubjectID)
+	ts.Equal("session_api_admin_user", got.SubjectDisplayName, "the user's display attribute is resolved")
 	ts.NotEmpty(got.UserAgent, "the sign-in's User-Agent is recorded")
 	ts.NotEmpty(got.CreationIP, "the IP the session was created from is recorded")
 	ts.NotEmpty(got.LastActiveIP, "the sign-in's IP is recorded")
@@ -310,6 +323,47 @@ func (ts *SessionAPITestSuite) TestSSOJoinListsBothApplications() {
 	ts.Equal(got.ID, byApp.Sessions[0].ID, "the joining application lists the same session")
 }
 
+// A delegated agent that signs the user in over SSO joins the session as a participant, which every listing marks
+// as an agent, names by the agent type's display attribute and shows with the agent's logo.
+func (ts *SessionAPITestSuite) TestSSOJoinListsDelegatedAgent() {
+	userID := ts.createUser("session_api_agent_user")
+	agentID := ts.createDelegatedAgent()
+
+	client := ts.newSessionClient()
+	tokens := ts.signIn(client, "session_api_agent_user", "openid", "agent_1")
+	ts.Require().True(ts.ssoSatisfies(client, agentClientID, "agent_2"),
+		"the agent must sign the user in over SSO for this test to mean anything")
+
+	assertAgentNamed := func(session testutils.SessionView, raw string) {
+		ts.Require().Len(session.Participants, 2, raw)
+		ts.Equal("app", session.Participants[0].Type, "the application the user signed in to first is an app")
+		agent := session.Participants[1]
+		ts.Equal(agentID, agent.AppID, "the agent joins the session under its own ID")
+		ts.Equal("agent", agent.Type, "the agent is marked as an agent")
+		ts.Equal(agentName, agent.AppName, "the agent is named by its type's display attribute")
+		ts.Equal(agentLogoURL, agent.AppLogoURL, "the agent is shown with its logo")
+	}
+
+	var byUser testutils.SessionListView
+	status, raw := ts.getSessions(testutils.GetHTTPClient(), "/sessions?userId="+url.QueryEscape(userID), &byUser)
+	ts.Require().Equal(http.StatusOK, status, raw)
+	ts.Require().Len(byUser.Sessions, 1, "the agent joins the session instead of starting one: %s", raw)
+	assertAgentNamed(byUser.Sessions[0], raw)
+
+	var byAgent testutils.SessionListView
+	status, raw = ts.getSessions(testutils.GetHTTPClient(), "/sessions?appId="+url.QueryEscape(agentID), &byAgent)
+	ts.Require().Equal(http.StatusOK, status, raw)
+	ts.Require().Len(byAgent.Sessions, 1, raw)
+	ts.Equal(byUser.Sessions[0].ID, byAgent.Sessions[0].ID, "the agent lists the session it joined")
+	assertAgentNamed(byAgent.Sessions[0], raw)
+
+	var mine testutils.SessionListView
+	status, raw = ts.getSessions(testutils.GetHTTPClientWithToken(tokens.AccessToken), "/users/me/sessions", &mine)
+	ts.Require().Equal(http.StatusOK, status, raw)
+	ts.Require().Len(mine.Sessions, 1, raw)
+	assertAgentNamed(mine.Sessions[0], raw)
+}
+
 // Listing by application finds the sessions the application has joined, and paging splits them with the
 // filter carried into the links.
 func (ts *SessionAPITestSuite) TestListByApplicationPages() {
@@ -351,8 +405,8 @@ func (ts *SessionAPITestSuite) TestSelfListMarksCurrentSession() {
 	ts.Require().Equal(2, list.TotalResults, "each browser holds its own session")
 	current := 0
 	for _, s := range list.Sessions {
-		ts.Equal(userID, s.UserID, "a userId parameter can't widen /users/me/sessions")
-		ts.Empty(s.UserDisplayName, "own sessions don't resolve the user's name")
+		ts.Equal(userID, s.SubjectID, "a userId parameter can't widen /users/me/sessions")
+		ts.Empty(s.SubjectDisplayName, "own sessions don't resolve the user's name")
 		ts.Require().NotNil(s.IsCurrent, "own sessions always say whether they are current")
 		if *s.IsCurrent {
 			current++
@@ -388,7 +442,7 @@ func (ts *SessionAPITestSuite) TestDirectSessionIsListed() {
 		ts.Require().Len(list.Sessions, 2, "%s lists two sessions: %s", path, raw)
 		typeByID := map[string]string{}
 		for _, s := range list.Sessions {
-			ts.Equal(userID, s.UserID, "%s lists only the user's sessions", path)
+			ts.Equal(userID, s.SubjectID, "%s lists only the user's sessions", path)
 			typeByID[s.ID] = s.Type
 		}
 		ts.Equal(map[string]string{ssoID: "SSO", directID: "DIRECT"}, typeByID,
@@ -553,7 +607,7 @@ func (ts *SessionAPITestSuite) TestOrgAdminSeesOnlyItsOU() {
 	ts.Require().Equal(1, byDirectApp.TotalResults, raw)
 	ts.Require().Len(byDirectApp.Sessions, 1, raw)
 	ts.Equal("DIRECT", byDirectApp.Sessions[0].Type, "the direct sign-in under the child is listed")
-	ts.Equal(directUserID, byDirectApp.Sessions[0].UserID)
+	ts.Equal(directUserID, byDirectApp.Sessions[0].SubjectID)
 	ts.Require().Len(byDirectApp.Sessions[0].Participants, 1)
 	ts.Equal(childOUID, byDirectApp.Sessions[0].Participants[0].OUID)
 

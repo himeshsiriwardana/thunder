@@ -257,6 +257,11 @@ func (a *authAssertExecutor) checkAssurance(ctx *providers.NodeContext,
 			logger.Debug(ctx.Context, "Ignoring malformed max_age", log.String("maxAge", rawMaxAge))
 			return nil
 		}
+		// A sign-in completed in this execution is as fresh as authentication gets. Its auth_time is
+		// truncated to the second, so comparing it with the clock could read it a second old.
+		if ctx.RuntimeData[common.RuntimeKeyAuthenticatedInExecution] == dataValueTrue {
+			return nil
+		}
 		if time.Now().UTC().Unix()-a.resolveAuthTime(ctx) > maxAge {
 			logger.Debug(ctx.Context, "Authentication is older than max_age; re-authentication required")
 			return &ErrInteractionRequired
@@ -409,7 +414,7 @@ func (a *authAssertExecutor) recordDirectSession(ctx *providers.NodeContext, ent
 		FlowVersion:   flowIn.FlowVersion,
 		AppID:         ctx.Application.ID,
 		TokenFamilyID: binding.tokenFamilyID,
-		ClientInfo:    session.ClientInfoFrom(ctx.Context),
+		ClientInfo:    sessionClientInfo(ctx),
 	})
 }
 

@@ -117,10 +117,12 @@ var (
 			`FROM "SESSION_PARTICIPANT" WHERE SESSION_ID = $1 AND DEPLOYMENT_ID = $2 ORDER BY FIRST_JOINED_AT`,
 	}
 
-	// queryDeleteParticipantsBySessionID removes all participants of a session.
+	// queryDeleteParticipantsBySessionID removes all participants of a session and returns the rows it removed.
+	// The DELETE ... RETURNING form is valid in both PostgreSQL and SQLite.
 	queryDeleteParticipantsBySessionID = model.DBQuery{
-		ID:    "SEQ-SESS-11",
-		Query: `DELETE FROM "SESSION_PARTICIPANT" WHERE SESSION_ID = $1 AND DEPLOYMENT_ID = $2`,
+		ID: "SEQ-SESS-11",
+		Query: `DELETE FROM "SESSION_PARTICIPANT" WHERE SESSION_ID = $1 AND DEPLOYMENT_ID = $2 ` +
+			`RETURNING SESSION_ID, APP_ID, OU_ID, FIRST_JOINED_AT, LAST_ACTIVE_AT, TFID`,
 	}
 
 	// queryDeleteSession removes the session row itself.
@@ -298,6 +300,27 @@ var (
 		ID: "SEQ-SESS-28",
 		Query: `UPDATE "SESSION_PARTICIPANT" SET TFID = CASE WHEN TFID = $1 THEN $2 ELSE TFID END ` +
 			`WHERE SESSION_ID = $3 AND APP_ID = $4 AND OU_ID = $5 AND DEPLOYMENT_ID = $6 RETURNING TFID`,
+	}
+
+	// queryGetSessionByID fetches a session, SSO or direct, by its id, the sid its tokens carry. Liveness
+	// checks (state, deadlines) are applied by the caller, not here.
+	queryGetSessionByID = model.DBQuery{
+		ID: "SEQ-SESS-29",
+		Query: `SELECT SESSION_ID, TYPE, SUBJECT_ID, FLOW_ID, FLOW_VERSION, FLOW_EXECUTION_ID, HANDLE_ID, ` +
+			`AUTHENTICATED_AT, CREATED_AT, LAST_ACTIVE_AT, IDLE_EXPIRES_AT, ABSOLUTE_EXPIRES_AT, ` +
+			`PROPERTIES, STATE, VERSION ` +
+			`FROM "SESSION" WHERE SESSION_ID = $1 AND DEPLOYMENT_ID = $2`,
+	}
+
+	// queryListAllLiveSessionsBySubject returns every live session of a subject, SSO and direct, within both its
+	// stored deadlines. Backed by idx_session_subject.
+	queryListAllLiveSessionsBySubject = model.DBQuery{
+		ID: "SEQ-SESS-30",
+		Query: `SELECT SESSION_ID, TYPE, SUBJECT_ID, FLOW_ID, FLOW_VERSION, FLOW_EXECUTION_ID, HANDLE_ID, ` +
+			`AUTHENTICATED_AT, CREATED_AT, LAST_ACTIVE_AT, IDLE_EXPIRES_AT, ABSOLUTE_EXPIRES_AT, ` +
+			`PROPERTIES, STATE, VERSION ` +
+			`FROM "SESSION" WHERE SUBJECT_ID = $1 AND STATE = 'ACTIVE' ` +
+			`AND IDLE_EXPIRES_AT > $2 AND ABSOLUTE_EXPIRES_AT > $2 AND DEPLOYMENT_ID = $3`,
 	}
 )
 

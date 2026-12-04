@@ -1,7 +1,7 @@
 # SDK Development Specification
 
 - **Status:** Draft
-- **Version:** 0.11
+- **Version:** 0.13
 - **Related documents:**
   [threat-model.md](threat-model.md),
   [#5305](https://github.com/thunder-id/thunderid/issues/5305),
@@ -10,12 +10,15 @@
   [#5354](https://github.com/thunder-id/thunderid/discussions/5354),
   [#5162](https://github.com/thunder-id/thunderid/issues/5162),
   [#5155](https://github.com/thunder-id/thunderid/issues/5155),
+  [#6682](https://github.com/thunder-id/thunderid/issues/6682),
   [RFC 6749](https://datatracker.ietf.org/doc/html/rfc6749),
   [RFC 7636](https://datatracker.ietf.org/doc/html/rfc7636),
   [RFC 9396](https://datatracker.ietf.org/doc/html/rfc9396),
   [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html),
   [OpenID Connect Back-Channel Logout 1.0](https://openid.net/specs/openid-connect-backchannel-1_0.html),
-  [back-channel logout specification](../back-channel-logout/spec.md)
+  [back-channel logout specification](../back-channel-logout/spec.md),
+  [BFF contract specification](../bff/spec.md),
+  [RFC 10017](https://www.rfc-editor.org/rfc/rfc10017.html)
 
 ## Summary
 
@@ -337,12 +340,13 @@ this table already covers.
 
 | Key | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `storage` | Storage adapter | No | Platform default | See [Security requirements](#security-requirements). |
+| `storage` | Storage adapter, or one per kind of data | No | Platform default | One adapter for everything, or an adapter for each kind of data (`session`, `sessionState`, `transient`, `persisted`). A kind left out uses the `session` adapter, and a `session` adapter left out uses the platform default. See [Storage adapters](#storage-adapters) and [Security requirements](#security-requirements). |
 | `tokenValidation` | Object | No | Validation on | Clock tolerance, and per-claim switches that MUST be rejected when they would disable a check required by [Security requirements](#security-requirements) against a non-loopback `baseUrl`. Disabling a mandatory check is a test affordance, not a deployment option. |
 | `tokenLifecycle` | Object | No | Platform default | Refresh timing and lifecycle behaviour. |
 | `allowedExternalUrls` | List | No | Empty | Origins the SDK may attach an access token to when tokens are held in isolated storage. Every entry MUST use HTTPS. See [Token attachment](#token-attachment) for how entries are matched. |
 | `session` | Object | No | Disabled | Browser SDKs only. Behaviour around the server's SSO session. `silentSignIn.beforeRedirect` (default `false`) makes `signIn` try a silent `prompt=none` sign-in first and continue with the redirect when it fails; it MUST be skipped when the caller sets its own `prompt`. `silentSignIn.timeout` (milliseconds, default `10000`) bounds how long a silent sign-in waits before reporting the user as signed out, including from `signInSilently`. Silent sign-in only finds the session when the browser sends the server's session cookie to the iframe, which needs the application on the same site as the server. |
 | `backchannelLogout` | Object | No | Disabled | Server-side SDKs only. For an SDK that mounts the back-channel logout handler itself, turns on [back-channel logout handling](#back-channel-logout-handling): `enabled`, the `path` of the handler, and the `store` that records ended sessions. An SDK that exposes the handler for the application to mount takes the store on the handler instead and does not read this key. An SDK that cannot receive the request MUST document the key as unsupported. |
+| `sessionSecret` | String | No | None | Server-side SDKs only. Encrypts a session kept in a cookie, in the [BFF contract](../bff/spec.md#the-encrypted-session-cookie) format. Read from `THUNDERID_SESSION_SECRET` when not configured. MUST be at least 32 bytes; in production a missing or shorter secret MUST stop the SDK from handling sessions. |
 | `organizationHandle` | String | No | None | Organization identifier, required when a custom domain is configured. |
 | `organizationChain` | Object | No | None | Chained authentication across organization contexts. |
 
@@ -506,6 +510,68 @@ Requirements:
    component shows each eligible attribute's status and, for an unverified email or mobile
    number, the verify action.
 
+#### Personal agent self-service
+
+Personal agent self-service lets a signed-in user manage the agents they own, such as an
+assistant that acts on their behalf, through the `/users/me/agents` API. The agents are listed
+in the organization unit the access token names. It is optional: an SDK MAY ship it, and one
+that does MUST follow this section.
+
+| Operation | Contract |
+|---|---|
+| `getMeAgents` | Returns one page of the agents the user owns, with the total count. Accepts `limit`, `offset`, and a `kind` that lists only agents of that kind, such as `personal-assistant`. |
+| `getMeAgent` | Returns one of the user's agents by identifier, with its display name. |
+| `updateMeAgent` | Replaces the part of a personal agent its owner may change: the description, the attributes (the name included), the grant types, and the redirect URIs. Returns the updated agent. |
+| `deleteMeAgent` | Deletes one of the user's personal agents. Returns nothing. |
+| `suspendMeAgent` | Places the user's own suspension on one of their personal agents. Returns nothing. |
+| `unsuspendMeAgent` | Lifts the user's own suspension of one of their personal agents. Returns nothing. |
+| `suspendAllMeAgents` | Places the user's own suspension on every personal agent they have not already suspended. Returns how many it suspended. |
+
+Requirements:
+
+1. These are the signed-in user's own requests. They MUST be sent with the user's access token
+   through the SDK's authenticated transport, as the other `/users/me` requests are, and
+   `http.fetcher` MUST NOT apply to them. An SDK MAY accept a fetcher passed to a single call,
+   as it does for its other `/users/me` requests. The SDK MUST NOT mint or widen a credential
+   for them. The server refuses a delegated token, such as an agent's token for its owner.
+   Where the application signs users in on its own backend, these requests follow the SDK's
+   handling of its other `/users/me` requests.
+2. The collection URL is `baseUrl` followed by `/users/me/agents`, unless the SDK offers an
+   endpoint override for it and the application sets one. A single agent is addressed as the
+   collection URL followed by `/` and its percent-encoded identifier. `suspendMeAgent` and
+   `unsuspendMeAgent` send `POST` to the agent's URL followed by `/suspend` and `/unsuspend`, and
+   `suspendAllMeAgents` sends `POST` to the collection URL followed by `/suspend`.
+3. A blank or whitespace-only agent identifier MUST fail input validation before any network
+   call, as [Error model](#error-model) requires, with the code the SDK documents for invalid
+   input.
+4. HTTP 403 and 404 MUST surface as distinct error codes, as for management operations. The
+   SDK MUST NOT produce a user-visible side effect from an operation; the components decide
+   what the user sees.
+5. An agent's name is its `display` value, then its `name` attribute, then its identifier.
+   `getMeAgent` requests the display value; `getMeAgents` does not, so a listed agent is named
+   by its `name` attribute.
+6. An update replaces what it names, so `updateMeAgent` MUST send the attributes, the grant
+   types, and the redirect URIs every time, empty lists included. An edit MUST start from the
+   agent as read and send back the attributes it does not change. The edit form offers the
+   authorization code, CIBA, and refresh token grants, requires a name, and requires a redirect
+   URI while the authorization code grant is selected.
+7. The owner's suspension is independent of the organization's and of any other party's. Who
+   holds an agent suspended is read from `status.details.appliedBy`. The SDK offers Unsuspend
+   only while the owner holds a suspension, and Suspend otherwise. Lifting the owner's
+   suspension leaves any other in force.
+8. The admin agent views apply the same rule to the organization: they offer the
+   organization's Suspend when the agent is active or only other parties hold it suspended, and
+   Unsuspend while the organization holds a suspension or the agent is suspended with no party
+   named.
+9. A UI SDK ships a personal agent list and a personal agent details component, each with a
+   `Base` variant. The list shows only agents of kind `personal-assistant`. Editing, deleting,
+   and suspending are each off unless the application turns them on, and a read-only
+   (declarative) agent offers no edit or delete. In the components' own rendering, deleting an
+   agent, suspending one, and suspending all of them MUST ask the user to confirm first, and a
+   pending confirmation belongs to the agent it was opened for. A custom rendering receives the
+   actions and owns their confirmation. The details show who holds the agent suspended when the
+   server names them.
+
 #### Back-channel logout handling
 
 When a session ends at the ThunderID server, the server notifies every application that took
@@ -561,6 +627,29 @@ Requirements:
    document this.
 8. An SDK that cannot decrypt an encrypted logout token MUST document that back-channel logout
    is unsupported for a client configured for ID token encryption.
+
+#### Backend for Frontend
+
+RFC 10017 recommends, for business applications and applications that handle personal data, that
+a browser-based application keep no token in the browser and leave OAuth to a Backend for
+Frontend (BFF) on its own origin. The [BFF contract specification](../bff/spec.md) defines what
+that server serves. An SDK takes one of two roles in it:
+
+- **Client.** A Platform SDK that runs in a browser or a mobile application, and the Framework
+  Specific SDKs on it, MAY offer a `backend` mode, configured with `endpoints.backend`. In that
+  mode the SDK calls the BFF's endpoints and never ThunderID, holds no token, and sends
+  `X-Requested-With: XMLHttpRequest` on every call it makes to the BFF. An operation that would
+  return a token rejects with a documented error, unless the application configured requests
+  that skip the BFF's proxy.
+- **Server.** A Framework Specific SDK with a server runtime MAY serve the contract. One that
+  does MUST serve every endpoint, response shape, status code, request rule and cookie rule of the
+  BFF contract specification, and an SDK that keeps the session in a cookie MUST encrypt it in the
+  contract's format, so that implementations read each other's cookies. In the JavaScript
+  ecosystem the Node Platform SDK owns the contract (`handleBffRequest`, `SessionCookie`), and
+  each Framework Specific SDK supplies only its own sign-in and session operations.
+
+A server that is not a BFF, such as a service that calls APIs with `client_credentials` or an API
+that only verifies bearer tokens, has no browser session, and this section does not apply to it.
 
 #### Authorization details
 
@@ -625,7 +714,7 @@ own.
 | Actions | Trigger an operation | Sign-in button, sign-out button, sign-up button |
 | Auth flow | Handle the redirect callback | Callback |
 | Control | Render conditionally on auth state | Signed-in, signed-out, loading |
-| Presentation | Render identity UI | Sign-in, sign-up, recovery, accept invite, invite user, user, user avatar, user dropdown, user profile, verify attribute, language switcher |
+| Presentation | Render identity UI | Sign-in, sign-up, recovery, accept invite, invite user, user, user avatar, user dropdown, user profile, verify attribute, personal agent list, personal agent details, language switcher |
 
 Requirements:
 
@@ -639,6 +728,8 @@ Requirements:
 5. In embedded mode, the sign-in and sign-up components MUST render the server-described flow
    step rather than a hard-coded form, so that a change to the server flow does not require an
    SDK release.
+6. The components of an optional capability, verify attribute and the personal agent list and
+   details, are required only of an SDK that ships that capability.
 
 #### Flow element identifiers
 
@@ -728,6 +819,56 @@ Every SDK MUST accept a caller-supplied storage adapter. That adapter is outside
 control and can be weaker than the platform default, so an SDK MUST document that the secure
 default applies only when it is the one in use.
 
+<a id="storage-adapters"></a>
+
+**Storage adapters.** An adapter has three operations: read a string by key, write a string
+under a key with an optional time to live in seconds, and remove a key. Sign-out clears session
+state by removing every key it holds, so an adapter needs no separate clear operation. A read
+returns nothing, or an empty object, for a missing key, and fails only when the read itself
+fails. The SDK MUST NOT take a failed read for a missing value: a missing logout record or a
+missing session would let a request through that should be refused. An adapter that cannot
+expire values MAY ignore the time to live. `storage` takes one
+adapter, or an adapter for each kind of data the SDK keeps:
+
+| Kind | Holds | Kept for |
+|---|---|---|
+| `session` | Sessions and their tokens, and the records back-channel logout needs | The session lifetime |
+| `sessionState` | A sign-in in progress: the PKCE verifier, `state`, and the `authId` of an embedded flow | The sign-in, at most 15 minutes, and cleared when the code is exchanged |
+| `transient` | Short-lived data tied to a session | The session lifetime |
+| `persisted` | Data kept across sign-outs, such as the application id | Until removed |
+
+A kind left out uses the `session` adapter, so one adapter is enough for every deployment and a
+sign-in that starts on one instance can finish on another. With no `session` adapter, the SDK
+uses its platform default for every kind. An SDK MAY keep a kind in a place the
+platform requires, such as a browser keeping a sign-in in progress where every tab can read it.
+
+The client configuration, which holds the client secret, the provider metadata, and client-wide
+state that describes them (such as whether the metadata was loaded) MUST stay in the SDK's own
+process and MUST NOT be written to a caller-supplied adapter. They are rebuilt from configuration
+on every instance, and shared they would put a secret in a store the SDK does not control.
+
+Keys are `<vendor>:<instance>:<client id>:<kind>[:<id>]`, such as
+`thunderid:0:CONSOLE:session:<session id>`. The vendor is the configured `vendor` and the instance
+is the `instanceId`. An application without a client id, such as one that only runs embedded
+flows, is told apart by its application id in that segment, and one with neither gets `_`, so
+every key has the same segments and two contexts or two applications sharing an adapter never
+read each other's data. The client id and the id MUST be URI-encoded, so a `:` in one cannot
+shift the segments. Segments are separated by `:`, the namespace separator of Redis and similar
+stores, and named in kebab case like the session cookies (`<vendor>-session`,
+`<vendor>-session-state`). Keys do not name the server, so applications of different servers
+that share an adapter with the same client id MUST be told apart by `vendor` or by a prefix the
+adapter adds.
+
+Where an SDK keeps its session in a cookie (a BFF), a `session` adapter moves the session to the
+server: the cookie MUST then carry only a sealed reference to the session. The session MUST be a
+single record, the one the SDK keeps the session's tokens in, with the claims the cookie would
+have carried beside them, so a token refresh, sign-out, and back-channel logout all act on one
+record. It MUST expire with the session cookie, and a reference whose record is gone MUST be
+treated as signed out, so removing the record ends the session on every instance. A cookie that
+carries its whole session, issued before the adapter was configured, MUST still be read until it
+expires. The SDK records back-channel logouts in the `session` adapter unless the application
+gives a store of its own for them.
+
 <a id="token-attachment"></a>
 
 **Isolated storage and token attachment.** Where tokens are held in isolated storage and the
@@ -747,7 +888,10 @@ it to an origin that does not match.
 **PKCE.** Mandatory in redirect mode, regardless of server configuration. The verifier is
 cryptographically random, 43 to 128 characters drawn from the RFC 7636 unreserved set
 (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`), held only in memory, and cleared as soon as the
-exchange completes. The challenge method is S256; `plain` MUST NOT be used.
+exchange completes. A server SDK given a `sessionState` adapter, so that a sign-in can finish on
+another instance, MAY keep the verifier there instead, on the server and never in the browser,
+for no longer than the sign-in may take (at most 15 minutes), and MUST still remove it as soon as
+the exchange completes. The challenge method is S256; `plain` MUST NOT be used.
 
 **State.** A cryptographically random `state` on every authorization request, validated on
 callback. A mismatch fails authentication.
@@ -811,6 +955,15 @@ with stored tokens updated atomically, concurrent refreshes are deduplicated to 
 in-flight request, and sign-out revokes server-side before clearing local state. An SDK that
 handles back-channel logout binds each session to the `sid` of its ID token, so the session can
 be found when the server reports that `sid` ended.
+
+**Session cookies.** A server-side SDK that keeps a browser session in a cookie encrypts it, never
+only signs it, so the tokens in it cannot be read by whoever holds the cookie. With a `storage`, the SDK MAY keep the
+session there and put only an encrypted reference to it in the cookie. The cookie is
+`HttpOnly`, `SameSite=Strict` unless the application chooses `Lax`, and `Path=/` with no `Domain`,
+and in production `Secure` and named with the `__Host-Http-` prefix. A sign-in in progress travels in a
+separate `Lax` cookie, so it survives the redirect back to the callback. A deletion repeats the attributes the cookie was set with, since a
+browser ignores the deletion of a `__Host-` cookie otherwise. An endpoint that acts on the session
+for a browser follows the request rules of the [BFF contract](../bff/spec.md#request-rules).
 
 Threats, trust boundaries, and residual risks are analysed in
 [threat-model.md](threat-model.md).
@@ -1244,6 +1397,48 @@ server recorded and nothing else.
 - **AC10.6:** Given a changed email address or mobile number, when the profile saves it, then
   it shows the stored value and its reported status and waits for Verify before starting a flow.
 
+### R11. A BFF that any client SDK can use
+
+**Requirement:** As a developer running a browser-based application on a ThunderID server SDK, I
+want that SDK to act as the application's Backend for Frontend as RFC 10017 recommends, so no
+token reaches the browser and any client SDK in `backend` mode works with it.
+
+**Acceptance criteria:**
+
+- **AC11.1:** Given a server-side SDK that serves the BFF contract, when the contract's
+  conformance checks run against it, then it meets every requirement of the
+  [BFF contract specification](../bff/spec.md#requirements).
+- **AC11.2:** Given a server-side SDK that keeps the session in a cookie, when the cookie is read
+  without the session secret, then none of the tokens in it can be recovered.
+- **AC11.3:** Given two server-side SDKs configured with the same session secret, when one reads a
+  session cookie the other wrote, then it reads the same session.
+- **AC11.4:** Given a client SDK in `backend` mode, when it makes any call to the BFF, then the call
+  carries `X-Requested-With: XMLHttpRequest`, and the SDK holds no token afterwards unless the
+  application configured requests that skip the BFF's proxy.
+
+### R12. Personal agent self-service that keeps each party's suspension its own
+
+**Requirement:** As a developer whose users own agents that act for them, I want the SDK to let
+a signed-in user list, edit, delete, and suspend their own agents, so my application gives
+users control of their agents without touching what the organization decided.
+
+**Acceptance criteria:**
+
+- **AC12.1:** Given a signed-in user, when any personal agent operation runs, then the request
+  carries the user's access token through the SDK's own transport and never `http.fetcher`.
+- **AC12.2:** Given a blank or whitespace-only agent identifier, when an operation that takes
+  one is called, then the SDK fails input validation before any network call.
+- **AC12.3:** Given an agent with attributes the edit does not change, when the update is
+  sent, then it carries those attributes unchanged, and the grant types and redirect URIs even
+  when they are empty.
+- **AC12.4:** Given an agent the organization alone holds suspended, when its details are
+  shown to the owner, then they offer Suspend and not Unsuspend; given one the owner holds
+  suspended, they offer Unsuspend.
+- **AC12.5:** Given a delete, suspend, or suspend-all action in a component's own rendering,
+  when the user picks it, then no request is sent until the user confirms.
+- **AC12.6:** Given a 403 or a 404 response, when the operation fails, then the two surface as
+  distinct error codes.
+
 ## Change log
 
 | Version | Date | Change |
@@ -1259,3 +1454,5 @@ server recorded and nothing else.
 | 0.9 | 2026-11-03 | Self user attribute verification added as an optional capability (R10). |
 | 0.10 | 2026-11-10 | The built-in profile waits for Verify after a contact save instead of starting verification by itself (AC10.6). |
 | 0.11 | 2026-11-22 | Consent rendering keeps the limits an authorization details row carries (minimum, maximum, exclusive limits, step, fewest and most list items) and shows the row's description. |
+| 0.12 | 2026-11-27 | Backend for Frontend roles, the `sessionSecret` key, encrypted session cookies in the security floor, and R11, following the [BFF contract specification](../bff/spec.md) (#7095). |
+| 0.13 | 2026-12-04 | Personal agent self-service added as an optional capability (R12), with the personal agent list and details components. |

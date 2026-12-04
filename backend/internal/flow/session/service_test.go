@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
+	"github.com/thunder-id/thunderid/tests/mocks/actorprovidermock"
 	"github.com/thunder-id/thunderid/tests/mocks/entitymock"
 	"github.com/thunder-id/thunderid/tests/mocks/entitytypemock"
 	"github.com/thunder-id/thunderid/tests/mocks/transactionmock"
@@ -70,6 +73,7 @@ type serviceMocks struct {
 	entities    *entitymock.EntityServiceInterfaceMock
 	entityTypes *entitytypemock.EntityTypeServiceInterfaceMock
 	apps        *applicationProviderMock
+	actors      *actorprovidermock.ActorProviderMock
 }
 
 func (suite *ServiceTestSuite) newService() (*service, *serviceMocks) {
@@ -79,6 +83,7 @@ func (suite *ServiceTestSuite) newService() (*service, *serviceMocks) {
 		entities:    entitymock.NewEntityServiceInterfaceMock(suite.T()),
 		entityTypes: entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T()),
 		apps:        newApplicationProviderMock(suite.T()),
+		actors:      actorprovidermock.NewActorProviderMock(suite.T()),
 	}
 	svc := &service{
 		store:            m.store,
@@ -89,6 +94,7 @@ func (suite *ServiceTestSuite) newService() (*service, *serviceMocks) {
 		entities:         m.entities,
 		entityTypes:      m.entityTypes,
 		apps:             m.apps,
+		actors:           m.actors,
 		logger:           log.GetLogger(),
 	}
 	return svc, m
@@ -185,6 +191,116 @@ func (suite *ServiceTestSuite) TestResolve_StoreError() {
 	suite.Contains(err.Error(), "failed to resolve SSO session")
 }
 
+// --- IsLiveForApp ---
+
+func (suite *ServiceTestSuite) TestIsLiveForApp() {
+	now := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+	withDeadlines := func(idle, absolute time.Time) *Session {
+		s := liveStoreSession()
+		s.IdleExpiresAt, s.AbsoluteExpiresAt = idle, absolute
+		return s
+	}
+	ended := liveStoreSession()
+	ended.State = StateEnded
+	// The application takes part under an organization unit, which a refresh token may not record.
+	joined := []Participant{{SessionID: "sess-1", AppID: "app-1", OUID: "ou-1"}}
+
+	// A nil participants list means the case must not reach the participant lookup.
+	cases := []struct {
+		name         string
+		stored       *Session
+		participants []Participant
+		expLive      bool
+	}{
+		{"within both deadlines", withDeadlines(now.Add(time.Hour), now.Add(8*time.Hour)), joined, true},
+		{"no deadlines set", liveStoreSession(), joined, true},
+		{"application left the session", liveStoreSession(), []Participant{{SessionID: "sess-1", AppID: "app-2"}},
+			false},
+		{"past the idle deadline", withDeadlines(now.Add(-time.Second), now.Add(8*time.Hour)), nil, false},
+		{"at the idle deadline", withDeadlines(now, now.Add(8*time.Hour)), nil, false},
+		{"past the absolute deadline", withDeadlines(now.Add(time.Hour), now.Add(-time.Second)), nil, false},
+		{"not active", ended, nil, false},
+		{"unknown session", nil, nil, false},
+	}
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			svc, m := suite.newService()
+			m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(tc.stored, nil)
+			if tc.participants != nil {
+				m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return(tc.participants, nil)
+			}
+
+			live, err := svc.IsLiveForApp(context.Background(), "sess-1", "app-1", now)
+
+			suite.Require().NoError(err)
+			suite.Equal(tc.expLive, live)
+		})
+	}
+}
+
+// A session within its stored deadlines is still not live once the timeouts in effect have ended it.
+func (suite *ServiceTestSuite) TestIsLiveForApp_TimeoutsInEffect() {
+	now := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+	timeouts := newTimeouts(Config{}, deploymentLimits{})
+	timeouts.Idle, timeouts.Absolute = 30*time.Minute, time.Hour
+	withTimes := func(lastActive, created time.Time) *Session {
+		s := liveStoreSession()
+		s.LastActiveAt, s.CreatedAt = lastActive, created
+		return s
+	}
+
+	cases := []struct {
+		name    string
+		stored  *Session
+		expLive bool
+	}{
+		{"within both timeouts", withTimes(now.Add(-time.Minute), now.Add(-59*time.Minute)), true},
+		{"idle longer than the idle timeout", withTimes(now.Add(-31*time.Minute), now.Add(-31*time.Minute)), false},
+		{"older than the absolute timeout", withTimes(now.Add(-time.Minute), now.Add(-61*time.Minute)), false},
+	}
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			svc, m := suite.newService()
+			source := newTimeoutsSourceMock(suite.T())
+			source.EXPECT().current(mock.Anything).Return(timeouts).Once()
+			svc.timeouts = source
+			m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(tc.stored, nil)
+			if tc.expLive {
+				m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").
+					Return([]Participant{{SessionID: "sess-1", AppID: "app-1"}}, nil)
+			}
+
+			live, err := svc.IsLiveForApp(context.Background(), "sess-1", "app-1", now)
+
+			suite.Require().NoError(err)
+			suite.Equal(tc.expLive, live)
+		})
+	}
+}
+
+func (suite *ServiceTestSuite) TestIsLiveForApp_StoreError() {
+	svc, m := suite.newService()
+	m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(nil, errors.New("store down"))
+
+	live, err := svc.IsLiveForApp(context.Background(), "sess-1", "app-1", time.Now().UTC())
+
+	suite.Require().Error(err)
+	suite.False(live)
+	suite.Contains(err.Error(), "failed to load session")
+}
+
+func (suite *ServiceTestSuite) TestIsLiveForApp_ParticipantStoreError() {
+	svc, m := suite.newService()
+	m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return(nil, errors.New("store down"))
+
+	live, err := svc.IsLiveForApp(context.Background(), "sess-1", "app-1", time.Now().UTC())
+
+	suite.Require().Error(err)
+	suite.False(live)
+	suite.Contains(err.Error(), "failed to list session participants")
+}
+
 // --- FindCheckpoint ---
 
 // TestFindCheckpoint_Present also pins that the row itself is returned, not just its existence: the
@@ -259,6 +375,7 @@ func (suite *ServiceTestSuite) TestSaveCheckpoint_Establishes() {
 	suite.NotEmpty(res.Handle)
 	suite.Require().NotNil(created)
 	suite.Equal(created.AbsoluteExpiresAt, res.AbsoluteExpiresAt, "the result says when the new session ends")
+	suite.True(res.AuthenticatedAtRefreshed, "a new session's authentication time is this sign-in's")
 	suite.Equal(TypeSSO, created.Type)
 	suite.Equal("user-1", created.SubjectID)
 	suite.Equal("flow-1", created.FlowID)
@@ -308,6 +425,8 @@ func (suite *ServiceTestSuite) TestSaveCheckpoint_AttachesToExisting() {
 	suite.Equal("sess-1", savedCtx.SessionID)
 	suite.Equal("step_up", savedCtx.CheckpointID)
 	suite.False(touchedAt.IsZero(), "the re-authentication must refresh the session's auth time")
+	suite.Equal(touchedAt, res.AuthenticatedAt, "the result reports the refreshed auth time")
+	suite.True(res.AuthenticatedAtRefreshed, "the result says the auth time is this sign-in's")
 	suite.True(touchedIdle.After(touchedAt), "the idle deadline must slide past the new auth time")
 	suite.Equal("203.0.113.10", touched.LastActiveIP, "the re-authentication records the client's IP as last active")
 	suite.Equal("Mozilla/5.0 (Macintosh) Chrome/140.0", touched.UserAgent,
@@ -418,7 +537,9 @@ func (suite *ServiceTestSuite) TestSaveCheckpoint_SnapshotDropsTheOrganizationUn
 // authentication time must not cost the user their login, since the checkpoint itself is still valid.
 func (suite *ServiceTestSuite) TestSaveCheckpoint_ReauthRefreshFailureStillSaves() {
 	svc, m := suite.newService()
-	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
+	existing := liveStoreSession()
+	existing.AuthenticatedAt = time.Unix(1700000000, 0).UTC()
+	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(existing, nil)
 	runTx(m)
 	m.store.EXPECT().CreateContext(mock.Anything, mock.Anything).Return(nil)
 	m.store.EXPECT().Record(mock.Anything, mock.Anything).Return("", nil)
@@ -432,6 +553,8 @@ func (suite *ServiceTestSuite) TestSaveCheckpoint_ReauthRefreshFailureStillSaves
 	suite.Require().NoError(err, "a refresh failure must not fail the login")
 	suite.False(res.Skipped, "the checkpoint should still be saved")
 	suite.Equal("handle-abc", res.Handle)
+	suite.Equal(existing.AuthenticatedAt, res.AuthenticatedAt, "the session keeps its earlier auth time")
+	suite.False(res.AuthenticatedAtRefreshed, "the result must not present the earlier auth time as this sign-in's")
 }
 
 // TestSaveCheckpoint_NewSessionDoesNotTouch verifies the refresh is scoped to re-authentication: a
@@ -1028,7 +1151,7 @@ func (suite *ServiceTestSuite) TestTerminate_DeletesSessionAndPurges() {
 	runTx(m)
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
 	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
-	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil, nil)
 
 	got, err := svc.Terminate(context.Background(), "handle-abc", "flow-1")
 
@@ -1054,16 +1177,15 @@ func (suite *ServiceTestSuite) TestTerminate_RevokesParticipantFamilies() {
 
 	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
 	runTx(m)
-	// Families are revoked before the deletes, one per participant.
-	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return([]Participant{
+	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
+	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
+	// Families are revoked from the rows the participant delete returns, one per participant.
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return([]Participant{
 		{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"},
 		{SessionID: "sess-1", AppID: "app-2", TokenFamilyID: "tfid-b"},
 	}, nil)
 	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(nil)
 	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-b").Return(nil)
-	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
-	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
-	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil)
 
 	got, err := svc.Terminate(context.Background(), "handle-abc", "flow-1")
 
@@ -1077,15 +1199,43 @@ func (suite *ServiceTestSuite) TestTerminate_RevokesTheFamilyOfEveryOURow() {
 	svc, m, revoker := suite.newServiceWithRevoker()
 	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
 	runTx(m)
-	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return([]Participant{
+	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
+	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return([]Participant{
 		{SessionID: "sess-1", AppID: "app-1", OUID: "ou-x", TokenFamilyID: "tfid-x"},
 		{SessionID: "sess-1", AppID: "app-1", OUID: "ou-y", TokenFamilyID: "tfid-y"},
 	}, nil)
 	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-x").Return(nil).Once()
 	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-y").Return(nil).Once()
+
+	_, err := svc.Terminate(context.Background(), "handle-abc", "flow-1")
+
+	suite.Require().NoError(err)
+}
+
+// A participant that joins after a read of the session's participants is still among the rows the delete
+// removes, so it is revoked and notified too.
+func (suite *ServiceTestSuite) TestTerminate_RevokesAndNotifiesAParticipantThatJoinedBeforeTheDelete() {
+	revoker := NewCriteriaRevokerMock(suite.T())
+	svc, m, listener := suite.newServiceWithListener(revoker)
+	early := Participant{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"}
+	late := Participant{SessionID: "sess-1", AppID: "app-2", TokenFamilyID: "tfid-late"}
+
+	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
+	runTx(m)
+	// A read taken before the delete sees only the early participant.
+	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return([]Participant{early}, nil).Maybe()
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
 	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
-	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return([]Participant{early, late}, nil)
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(nil).Once()
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-late").Return(nil).Once()
+	listener.EXPECT().OnEvent(mock.Anything, TerminatedSession{
+		SessionID:    "sess-1",
+		SubjectID:    "user-1",
+		Participants: []Participant{early, late},
+		Reason:       TerminationReasonSignOut,
+	}).Once()
 
 	_, err := svc.Terminate(context.Background(), "handle-abc", "flow-1")
 
@@ -1120,7 +1270,9 @@ func (suite *ServiceTestSuite) TestTerminateBySubject_DeletesAllSessionsInOneTra
 	for _, sessionID := range []string{"sess-1", "sess-2"} {
 		m.store.EXPECT().DeleteSession(mock.Anything, sessionID).Return(true, nil)
 		m.store.EXPECT().Delete(mock.Anything, sessionID).Return(nil)
-		m.store.EXPECT().DeleteBySessionID(mock.Anything, sessionID).Return(nil)
+		m.store.EXPECT().DeleteBySessionID(mock.Anything, sessionID).Return([]Participant{
+			{SessionID: sessionID, AppID: "app-1", TokenFamilyID: "tfid-" + sessionID},
+		}, nil)
 	}
 
 	err := svc.TerminateBySubject(context.Background(), "user-1")
@@ -1526,6 +1678,7 @@ func (suite *ServiceTestSuite) TestDetachApplication_DeletesSessionWhenLastParti
 	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return(nil, nil)
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
 	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil, nil)
 
 	err := svc.DetachApplication(context.Background(), "app-only")
 
@@ -1552,6 +1705,7 @@ func (suite *ServiceTestSuite) TestDetachApplication_DetachesEveryOURow() {
 	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return(nil, nil).Once()
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil).Once()
 	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil).Once()
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil, nil).Once()
 
 	err := svc.DetachApplication(context.Background(), "app-1")
 
@@ -1616,9 +1770,22 @@ func (suite *ServiceTestSuite) newServiceWithListener(revoker CriteriaRevoker) (
 	*service, *serviceMocks, *TerminationListenerMock) {
 	svc, m := suite.newService()
 	svc.criteriaRevoker = revoker
+	svc.familiesEnforced = true
 	listener := NewTerminationListenerMock(suite.T())
 	suite.Require().NoError(svc.terminationTopic.Hook().Add(listener))
 	return svc, m, listener
+}
+
+// terminatedEvent matches the announced termination, which carries a recorder only for a revocation, the one
+// termination that returns how each application was asked.
+func terminatedEvent(want TerminatedSession) any {
+	return mock.MatchedBy(func(got TerminatedSession) bool {
+		if (got.Notifications != nil) != (want.Reason == TerminationReasonSessionRevocation) {
+			return false
+		}
+		got.Notifications = nil
+		return reflect.DeepEqual(want, got)
+	})
 }
 
 func (suite *ServiceTestSuite) TestTerminate_NotifiesListenerAfterCommit() {
@@ -1637,19 +1804,21 @@ func (suite *ServiceTestSuite) TestTerminate_NotifiesListenerAfterCommit() {
 			committed = err == nil
 			return err
 		}).Once()
-	// One read serves both the revoker and the listener.
-	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return(participants, nil).Once()
-	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(nil)
-	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-b").Return(nil)
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
 	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
-	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil)
-	listener.EXPECT().OnEvent(mock.Anything, TerminatedSession{
+	// The rows the participant delete returns serve both the revoker and the listener.
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(participants, nil).Once()
+	for _, tfid := range []string{"tfid-a", "tfid-b"} {
+		revoker.EXPECT().RevokeTokenFamily(mock.Anything, tfid).Return(nil).Run(func(context.Context, string) {
+			suite.False(committed, "families are revoked inside the terminating transaction")
+		}).Once()
+	}
+	listener.EXPECT().OnEvent(mock.Anything, terminatedEvent(TerminatedSession{
 		SessionID:    "sess-1",
 		SubjectID:    "user-1",
 		Participants: participants,
 		Reason:       TerminationReasonSignOut,
-	}).Run(func(context.Context, TerminatedSession) {
+	})).Run(func(context.Context, TerminatedSession) {
 		suite.True(committed, "the listener must run after the terminating transaction")
 	}).Once()
 
@@ -1665,11 +1834,9 @@ func (suite *ServiceTestSuite) TestTerminate_ListenerWithoutRevokerStillGetsPart
 
 	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
 	runTx(m)
-	// Without a revoker the read still happens, because the listener needs the list.
-	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return(participants, nil).Once()
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
 	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
-	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(participants, nil)
 	listener.EXPECT().OnEvent(mock.Anything, mock.MatchedBy(func(ended TerminatedSession) bool {
 		return ended.SessionID == "sess-1" && len(ended.Participants) == 1 &&
 			ended.Reason == TerminationReasonSignOut
@@ -1680,25 +1847,10 @@ func (suite *ServiceTestSuite) TestTerminate_ListenerWithoutRevokerStillGetsPart
 	suite.Require().NoError(err)
 }
 
-func (suite *ServiceTestSuite) TestTerminate_NoListenerNoRevokerReadsNoParticipants() {
-	svc, m := suite.newService()
-	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
-	runTx(m)
-	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
-	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
-	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil)
-
-	_, err := svc.Terminate(context.Background(), "handle-abc", "flow-1")
-
-	suite.Require().NoError(err)
-	m.store.AssertNotCalled(suite.T(), "ListBySessionID", mock.Anything, mock.Anything)
-}
-
 func (suite *ServiceTestSuite) TestTerminate_TransactionFailureDoesNotNotify() {
 	svc, m, listener := suite.newServiceWithListener(nil)
 	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
 	runTx(m)
-	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return([]Participant{{AppID: "app-1"}}, nil)
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(false, errors.New("db down"))
 
 	_, err := svc.Terminate(context.Background(), "handle-abc", "flow-1")
@@ -1707,33 +1859,40 @@ func (suite *ServiceTestSuite) TestTerminate_TransactionFailureDoesNotNotify() {
 	listener.AssertNotCalled(suite.T(), "OnEvent", mock.Anything, mock.Anything)
 }
 
-func (suite *ServiceTestSuite) TestTerminate_ListenerOnlyParticipantReadErrorStillTerminates() {
-	svc, m, listener := suite.newServiceWithListener(nil)
-	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
-	runTx(m)
-	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return(nil, errors.New("db down"))
-	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
-	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
-	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil)
-
-	got, err := svc.Terminate(context.Background(), "handle-abc", "flow-1")
-
-	suite.Require().NoError(err, "a read that only the listener needs must not block sign-out")
-	suite.Require().NotNil(got)
-	listener.AssertNotCalled(suite.T(), "OnEvent", mock.Anything, mock.Anything)
-}
-
-func (suite *ServiceTestSuite) TestTerminate_ParticipantReadErrorWithRevokerFailsBeforeDeletes() {
+func (suite *ServiceTestSuite) TestTerminate_ParticipantDeleteErrorFailsTheTermination() {
 	revoker := NewCriteriaRevokerMock(suite.T())
 	svc, m, listener := suite.newServiceWithListener(revoker)
 	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
 	runTx(m)
-	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return(nil, errors.New("db down"))
+	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
+	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil, errors.New("db down"))
 
 	_, err := svc.Terminate(context.Background(), "handle-abc", "flow-1")
 
-	suite.Require().Error(err, "the revoker cannot run without the list, so the session must stay")
-	m.store.AssertNotCalled(suite.T(), "DeleteSession", mock.Anything, mock.Anything)
+	suite.Require().Error(err)
+	suite.Contains(err.Error(), "failed to terminate session")
+	revoker.AssertNotCalled(suite.T(), "RevokeTokenFamily", mock.Anything, mock.Anything)
+	listener.AssertNotCalled(suite.T(), "OnEvent", mock.Anything, mock.Anything)
+}
+
+// A family that cannot be revoked fails the transaction, so the deletes roll back with it.
+func (suite *ServiceTestSuite) TestTerminate_RevocationFailureFailsTheTermination() {
+	revoker := NewCriteriaRevokerMock(suite.T())
+	svc, m, listener := suite.newServiceWithListener(revoker)
+	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
+	runTx(m)
+	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
+	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return([]Participant{
+		{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"},
+	}, nil)
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(errors.New("deny list unavailable"))
+
+	_, err := svc.Terminate(context.Background(), "handle-abc", "flow-1")
+
+	suite.Require().Error(err)
+	suite.Contains(err.Error(), "failed to terminate session")
 	listener.AssertNotCalled(suite.T(), "OnEvent", mock.Anything, mock.Anything)
 }
 
@@ -1743,12 +1902,6 @@ func (suite *ServiceTestSuite) TestTerminateBySubject_NotifiesOncePerSessionAfte
 		{SessionID: "sess-1", SubjectID: "user-1"},
 		{SessionID: "sess-2", SubjectID: "user-1"},
 	}, nil)
-	// One bulk read before the transaction covers every session.
-	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1", "sess-2"}).Return([]Participant{
-		{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"},
-		{SessionID: "sess-1", AppID: "app-2", TokenFamilyID: "tfid-b"},
-		{SessionID: "sess-2", AppID: "app-1", TokenFamilyID: "tfid-c"},
-	}, nil).Once()
 	committed := false
 	m.tx.EXPECT().Transact(mock.Anything, mock.Anything).RunAndReturn(
 		func(ctx context.Context, fn func(context.Context) error) error {
@@ -1759,8 +1912,15 @@ func (suite *ServiceTestSuite) TestTerminateBySubject_NotifiesOncePerSessionAfte
 	for _, sessionID := range []string{"sess-1", "sess-2"} {
 		m.store.EXPECT().DeleteSession(mock.Anything, sessionID).Return(true, nil)
 		m.store.EXPECT().Delete(mock.Anything, sessionID).Return(nil)
-		m.store.EXPECT().DeleteBySessionID(mock.Anything, sessionID).Return(nil)
 	}
+	// Each session's participant delete returns the rows that session's notification lists.
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return([]Participant{
+		{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"},
+		{SessionID: "sess-1", AppID: "app-2", TokenFamilyID: "tfid-b"},
+	}, nil).Once()
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-2").Return([]Participant{
+		{SessionID: "sess-2", AppID: "app-1", TokenFamilyID: "tfid-c"},
+	}, nil).Once()
 	var notified []TerminatedSession
 	listener.EXPECT().OnEvent(mock.Anything, mock.Anything).Run(
 		func(_ context.Context, ended TerminatedSession) {
@@ -1780,42 +1940,54 @@ func (suite *ServiceTestSuite) TestTerminateBySubject_NotifiesOncePerSessionAfte
 	suite.Len(notified[1].Participants, 1)
 	suite.Equal("tfid-c", notified[1].Participants[0].TokenFamilyID)
 	m.store.AssertNotCalled(suite.T(), "ListBySessionID", mock.Anything, mock.Anything)
+	m.store.AssertNotCalled(suite.T(), "ListBySessionIDs", mock.Anything, mock.Anything)
 }
 
-func (suite *ServiceTestSuite) TestTerminateBySubject_NoListenerSkipsParticipantRead() {
-	svc, m := suite.newService()
-	m.store.EXPECT().ListBySubject(mock.Anything, "user-1").Return([]Session{{SessionID: "sess-1"}}, nil)
+// A participant that joins after a read of the sessions' participants is still among the rows the delete
+// removes, so the notification names it.
+func (suite *ServiceTestSuite) TestTerminateBySubject_NotifiesAParticipantThatJoinedBeforeTheDelete() {
+	svc, m, listener := suite.newServiceWithListener(nil)
+	early := Participant{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"}
+	late := Participant{SessionID: "sess-1", AppID: "app-2", TokenFamilyID: "tfid-late"}
+	m.store.EXPECT().ListBySubject(mock.Anything, "user-1").Return([]Session{
+		{SessionID: "sess-1", SubjectID: "user-1"},
+	}, nil)
+	// A read taken before the delete sees only the early participant.
+	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).Return([]Participant{early}, nil).Maybe()
 	runTx(m)
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
 	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
-	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return([]Participant{early, late}, nil)
+	listener.EXPECT().OnEvent(mock.Anything, TerminatedSession{
+		SessionID:    "sess-1",
+		SubjectID:    "user-1",
+		Participants: []Participant{early, late},
+		Reason:       TerminationReasonSubjectRevocation,
+	}).Once()
 
 	err := svc.TerminateBySubject(context.Background(), "user-1")
 
 	suite.Require().NoError(err)
-	m.store.AssertNotCalled(suite.T(), "ListBySessionIDs", mock.Anything, mock.Anything)
 }
 
-func (suite *ServiceTestSuite) TestTerminateBySubject_ParticipantReadErrorStillTerminates() {
+func (suite *ServiceTestSuite) TestTerminateBySubject_ParticipantDeleteErrorFailsTheBatch() {
 	svc, m, listener := suite.newServiceWithListener(nil)
 	m.store.EXPECT().ListBySubject(mock.Anything, "user-1").Return([]Session{{SessionID: "sess-1"}}, nil)
-	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).Return(nil, errors.New("db down"))
 	runTx(m)
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil)
 	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
-	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil, errors.New("db down"))
 
 	err := svc.TerminateBySubject(context.Background(), "user-1")
 
-	suite.Require().NoError(err, "a failed participant read must not block the revocation")
+	suite.Require().Error(err)
+	suite.Contains(err.Error(), "failed to terminate subject sessions")
 	listener.AssertNotCalled(suite.T(), "OnEvent", mock.Anything, mock.Anything)
 }
 
 func (suite *ServiceTestSuite) TestTerminateBySubject_TransactionFailureDoesNotNotify() {
 	svc, m, listener := suite.newServiceWithListener(nil)
 	m.store.EXPECT().ListBySubject(mock.Anything, "user-1").Return([]Session{{SessionID: "sess-1"}}, nil)
-	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).
-		Return([]Participant{{SessionID: "sess-1", AppID: "app-1"}}, nil)
 	runTx(m)
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(false, errors.New("db down"))
 
@@ -1830,10 +2002,9 @@ func (suite *ServiceTestSuite) TestTerminate_DoesNotNotifyWhenAnotherTermination
 	svc, m, listener := suite.newServiceWithListener(nil)
 	m.store.EXPECT().GetByHandle(mock.Anything, "handle-abc").Return(liveStoreSession(), nil)
 	runTx(m)
-	m.store.EXPECT().ListBySessionID(mock.Anything, "sess-1").Return([]Participant{{AppID: "app-1"}}, nil)
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(false, nil)
 	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil)
-	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil, nil)
 
 	got, err := svc.Terminate(context.Background(), "handle-abc", "flow-1")
 
@@ -1849,17 +2020,16 @@ func (suite *ServiceTestSuite) TestTerminateBySubject_NotifiesOnlyForRowsItRemov
 		{SessionID: "sess-1", SubjectID: "user-1"},
 		{SessionID: "sess-2", SubjectID: "user-1"},
 	}, nil)
-	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1", "sess-2"}).Return([]Participant{
-		{SessionID: "sess-1", AppID: "app-1"},
-		{SessionID: "sess-2", AppID: "app-1"},
-	}, nil)
 	runTx(m)
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(false, nil)
 	m.store.EXPECT().DeleteSession(mock.Anything, "sess-2").Return(true, nil)
 	for _, sessionID := range []string{"sess-1", "sess-2"} {
 		m.store.EXPECT().Delete(mock.Anything, sessionID).Return(nil)
-		m.store.EXPECT().DeleteBySessionID(mock.Anything, sessionID).Return(nil)
 	}
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil, nil)
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-2").Return([]Participant{
+		{SessionID: "sess-2", AppID: "app-1"},
+	}, nil)
 	listener.EXPECT().OnEvent(mock.Anything, mock.MatchedBy(func(ended TerminatedSession) bool {
 		return ended.SessionID == "sess-2"
 	})).Once()
@@ -1881,12 +2051,13 @@ func (suite *ServiceTestSuite) TestTerminateBySubject_NotifiesOnlyForLiveSession
 		{SessionID: "shortened", LastActiveAt: now.Add(-31 * 24 * time.Hour), IdleExpiresAt: now.Add(time.Hour),
 			AbsoluteExpiresAt: now.Add(2 * time.Hour)},
 	}, nil)
-	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"live", "idle", "ended", "shortened"}).Return(nil, nil)
 	runTx(m)
 	for _, sessionID := range []string{"live", "idle", "ended", "shortened"} {
 		m.store.EXPECT().DeleteSession(mock.Anything, sessionID).Return(true, nil)
 		m.store.EXPECT().Delete(mock.Anything, sessionID).Return(nil)
-		m.store.EXPECT().DeleteBySessionID(mock.Anything, sessionID).Return(nil)
+		m.store.EXPECT().DeleteBySessionID(mock.Anything, sessionID).Return([]Participant{
+			{SessionID: sessionID, AppID: "app-1"},
+		}, nil)
 	}
 	listener.EXPECT().OnEvent(mock.Anything, mock.MatchedBy(func(ended TerminatedSession) bool {
 		return ended.SessionID == "live"
@@ -2212,10 +2383,125 @@ func expectUserDisplay(m *serviceMocks, display string) {
 		[]string{"employee"}).Return(map[string]string{"employee": "name"}, nil).Once()
 }
 
+// appEntity is an application's entity.
+func appEntity(id string) providers.Entity {
+	return providers.Entity{ID: id, Category: providers.EntityCategoryApp}
+}
+
+// agentEntity is an agent of the default type, whose display attribute is its name.
+func agentEntity(id, name string) providers.Entity {
+	return providers.Entity{
+		ID: id, Category: providers.EntityCategoryAgent, Type: "default",
+		Attributes: json.RawMessage(`{"name":"` + name + `"}`),
+	}
+}
+
+// expectParticipants makes the participants' one entity read, as the runtime, return the entities.
+func expectParticipants(m *serviceMocks, ids []string, entities ...providers.Entity) {
+	m.entities.EXPECT().GetEntitiesByIDs(mock.MatchedBy(security.IsRuntimeContext), ids).Return(entities, nil).Once()
+}
+
 // expectApp makes the application read as the runtime return the application with the name.
 func expectApp(m *serviceMocks, appID, name string) {
 	m.apps.EXPECT().GetApplication(mock.MatchedBy(security.IsRuntimeContext), appID).
 		Return(&providers.Application{Name: name}, nil).Once()
+}
+
+// expectAgentTypeDisplay makes the default agent type display its agents' name.
+func expectAgentTypeDisplay(m *serviceMocks) {
+	m.entityTypes.EXPECT().GetDisplayAttributesByHandles(mock.Anything, entitytype.TypeCategoryAgent,
+		[]string{"default"}).Return(map[string]string{"default": "name"}, nil).Once()
+}
+
+// expectAgentLogo makes the agent's inbound client hold the logo.
+func expectAgentLogo(m *serviceMocks, agentID, logoURL string) {
+	m.actors.EXPECT().GetInboundClientByID(mock.Anything, agentID).
+		Return(&providers.InboundClient{ID: agentID, Properties: map[string]any{"logo_url": logoURL}}, nil).
+		Once()
+}
+
+// Participants are read in one entity read, and only applications go to the application service. An agent is named
+// by its type's display attribute, with the logo its inbound client holds.
+func (suite *ServiceTestSuite) TestListSessions_NamesAgentParticipants() {
+	svc, m := suite.newService()
+	expectLivePage(m, false, "user-1", noOU, 30, 0, 2, []Session{listedSession("sess-1"), listedSession("sess-2")},
+		Participant{SessionID: "sess-1", AppID: "app-a"}, Participant{SessionID: "sess-1", AppID: "agent-1"},
+		Participant{SessionID: "sess-2", AppID: "agent-1"}, Participant{SessionID: "sess-2", AppID: "agent-2"})
+	expectUserDisplay(m, "Alice")
+	expectParticipants(m, []string{"app-a", "agent-1", "agent-2"}, appEntity("app-a"),
+		agentEntity("agent-1", "Trip Planner"), agentEntity("agent-2", "Mail Assistant"))
+	expectApp(m, "app-a", "App A")
+	expectAgentTypeDisplay(m)
+	expectAgentLogo(m, "agent-1", "https://example.com/agent-1.png")
+	m.actors.EXPECT().GetInboundClientByID(mock.Anything, "agent-2").
+		Return(&providers.InboundClient{ID: "agent-2"}, nil).Once()
+
+	resp, svcErr := svc.ListSessions(adminContext("", "system"), "user-1", "", 30, 0)
+
+	suite.Require().Nil(svcErr)
+	suite.Require().Len(resp.Sessions, 2)
+	planner := participantResponse{
+		AppID: "agent-1", Type: providers.EntityCategoryAgent, AppName: "Trip Planner",
+		AppLogoURL: "https://example.com/agent-1.png",
+	}
+	suite.Equal([]participantResponse{
+		{AppID: "app-a", Type: providers.EntityCategoryApp, AppName: "App A"}, planner,
+	}, resp.Sessions[0].Participants)
+	suite.Equal([]participantResponse{
+		planner, {AppID: "agent-2", Type: providers.EntityCategoryAgent, AppName: "Mail Assistant"},
+	}, resp.Sessions[1].Participants, "an agent whose inbound client holds no logo is named without one")
+}
+
+// A participant that is neither an application nor an agent, or whose entity read fails, gets no type, name or
+// logo, and the listing is still served.
+func (suite *ServiceTestSuite) TestListSessions_UnresolvedParticipantIsListedWithoutAName() {
+	cases := map[string]func(m *serviceMocks){
+		"not found": func(m *serviceMocks) {
+			expectParticipants(m, []string{"gone-1"})
+		},
+		"neither an application nor an agent": func(m *serviceMocks) {
+			expectParticipants(m, []string{"gone-1"},
+				providers.Entity{ID: "gone-1", Category: providers.EntityCategoryUser})
+		},
+		"failed read": func(m *serviceMocks) {
+			m.entities.EXPECT().GetEntitiesByIDs(mock.Anything, []string{"gone-1"}).
+				Return(nil, errors.New("db down")).Once()
+		},
+	}
+	for name, expectEntities := range cases {
+		suite.Run(name, func() {
+			svc, m := suite.newService()
+			expectLivePage(m, true, "gone-1", noOU, 30, 0, 1, []Session{listedSession("sess-1")},
+				Participant{SessionID: "sess-1", AppID: "gone-1"})
+			m.entities.EXPECT().GetEntitiesByIDs(mock.Anything, []string{"user-1"}).
+				Return([]providers.Entity{}, nil).Once()
+			expectEntities(m)
+
+			resp, svcErr := svc.ListSessions(adminContext("", "system"), "", "gone-1", 30, 0)
+
+			suite.Require().Nil(svcErr)
+			suite.Require().Len(resp.Sessions, 1)
+			suite.Equal([]participantResponse{{AppID: "gone-1"}}, resp.Sessions[0].Participants)
+		})
+	}
+}
+
+// A failed read of an agent's inbound client leaves only its logo out.
+func (suite *ServiceTestSuite) TestListSessions_AgentLogoReadFails() {
+	svc, m := suite.newService()
+	expectLivePage(m, true, "agent-1", noOU, 30, 0, 1, []Session{listedSession("sess-1")},
+		Participant{SessionID: "sess-1", AppID: "agent-1"})
+	m.entities.EXPECT().GetEntitiesByIDs(mock.Anything, []string{"user-1"}).Return([]providers.Entity{}, nil).Once()
+	expectParticipants(m, []string{"agent-1"}, agentEntity("agent-1", "Trip Planner"))
+	expectAgentTypeDisplay(m)
+	m.actors.EXPECT().GetInboundClientByID(mock.Anything, "agent-1").
+		Return(nil, &tidcommon.InternalServerError).Once()
+
+	resp, svcErr := svc.ListSessions(adminContext("", "system"), "", "agent-1", 30, 0)
+
+	suite.Require().Nil(svcErr)
+	suite.Equal([]participantResponse{{AppID: "agent-1", Type: providers.EntityCategoryAgent, AppName: "Trip Planner"}},
+		resp.Sessions[0].Participants)
 }
 
 func (suite *ServiceTestSuite) TestListSessions_ByUser() {
@@ -2224,7 +2510,8 @@ func (suite *ServiceTestSuite) TestListSessions_ByUser() {
 		Participant{SessionID: "sess-1", AppID: "app-a", TokenFamilyID: "tfid-secret"},
 		Participant{SessionID: "sess-1", AppID: "app-b"})
 	expectUserDisplay(m, "Alice")
-	// The caller may hold only the session permission, so applications are read as the runtime.
+	// The caller may hold only the session permission, so participants and applications are read as the runtime.
+	expectParticipants(m, []string{"app-a", "app-b"}, appEntity("app-a"), appEntity("app-b"))
 	m.apps.EXPECT().GetApplication(mock.MatchedBy(security.IsRuntimeContext), "app-a").
 		Return(&providers.Application{Name: "App A", LogoURL: "https://example.com/app-a.png"}, nil).Once()
 	m.apps.EXPECT().GetApplication(mock.MatchedBy(security.IsRuntimeContext), "app-b").
@@ -2240,8 +2527,8 @@ func (suite *ServiceTestSuite) TestListSessions_ByUser() {
 	got := resp.Sessions[0]
 	suite.Equal("sess-1", got.ID)
 	suite.Equal(TypeSSO, got.Type)
-	suite.Equal("user-1", got.UserID)
-	suite.Equal("Alice", got.UserDisplayName)
+	suite.Equal("user-1", got.SubjectID)
+	suite.Equal("Alice", got.SubjectDisplayName)
 	suite.Equal("Mozilla/5.0", got.UserAgent)
 	suite.Equal("198.51.100.7", got.CreationIP)
 	suite.Equal("203.0.113.10", got.LastActiveIP)
@@ -2249,9 +2536,12 @@ func (suite *ServiceTestSuite) TestListSessions_ByUser() {
 	suite.Equal("2026-06-16T18:00:00Z", got.AbsoluteExpiresAt)
 	suite.Nil(got.IsCurrent, "admin listings don't mark a current session")
 	suite.Equal([]participantResponse{
-		{AppID: "app-a", AppName: "App A", AppLogoURL: "https://example.com/app-a.png"},
-		{AppID: "app-b"},
-	}, got.Participants)
+		{
+			AppID: "app-a", Type: providers.EntityCategoryApp, AppName: "App A",
+			AppLogoURL: "https://example.com/app-a.png",
+		},
+		{AppID: "app-b", Type: providers.EntityCategoryApp},
+	}, got.Participants, "an application whose read fails is listed without its name")
 }
 
 // A user's direct sessions are listed with their SSO sessions, each with its type.
@@ -2262,6 +2552,7 @@ func (suite *ServiceTestSuite) TestListSessions_ListsDirectSessions() {
 	expectLivePage(m, false, "user-1", noOU, 30, 0, 2, []Session{listedSession("sess-1"), direct},
 		Participant{SessionID: "sess-1", AppID: "app-a"}, Participant{SessionID: "sess-2", AppID: "app-b"})
 	expectUserDisplay(m, "Alice")
+	expectParticipants(m, []string{"app-a", "app-b"}, appEntity("app-a"), appEntity("app-b"))
 	expectApp(m, "app-a", "App A")
 	expectApp(m, "app-b", "App B")
 
@@ -2272,7 +2563,8 @@ func (suite *ServiceTestSuite) TestListSessions_ListsDirectSessions() {
 	suite.Require().Len(resp.Sessions, 2)
 	suite.Equal(TypeSSO, resp.Sessions[0].Type)
 	suite.Equal(TypeDirect, resp.Sessions[1].Type)
-	suite.Equal([]participantResponse{{AppID: "app-b", AppName: "App B"}}, resp.Sessions[1].Participants)
+	suite.Equal([]participantResponse{{AppID: "app-b", Type: providers.EntityCategoryApp, AppName: "App B"}},
+		resp.Sessions[1].Participants)
 }
 
 func (suite *ServiceTestSuite) TestListSessions_ByAppResolvesEachNameOnce() {
@@ -2281,6 +2573,7 @@ func (suite *ServiceTestSuite) TestListSessions_ByAppResolvesEachNameOnce() {
 		[]Session{listedSession("sess-1"), listedSession("sess-2")},
 		Participant{SessionID: "sess-1", AppID: "app-a"}, Participant{SessionID: "sess-2", AppID: "app-a"})
 	m.entities.EXPECT().GetEntitiesByIDs(mock.Anything, []string{"user-1"}).Return(nil, errors.New("db down")).Once()
+	expectParticipants(m, []string{"app-a"}, appEntity("app-a"))
 	expectApp(m, "app-a", "App A")
 
 	resp, svcErr := svc.ListSessions(adminContext("", "system"), "", "app-a", 20, 20)
@@ -2290,7 +2583,7 @@ func (suite *ServiceTestSuite) TestListSessions_ByAppResolvesEachNameOnce() {
 	suite.Equal(21, resp.StartIndex)
 	suite.Equal(2, resp.Count)
 	suite.Contains(resp.Links, sysutils.Link{Href: "/sessions?offset=40&limit=20&appId=app-a", Rel: "next"})
-	suite.Empty(resp.Sessions[0].UserDisplayName, "a failed read leaves the name out")
+	suite.Empty(resp.Sessions[0].SubjectDisplayName, "a failed read leaves the name out")
 }
 
 // An administrator holding only the org permission sees the sessions and applications of the organization
@@ -2301,15 +2594,17 @@ func (suite *ServiceTestSuite) TestListSessions_OrgAdminSeesItsOwnOU() {
 		Participant{SessionID: "sess-1", AppID: "app-a", OUID: "ou-1"},
 		Participant{SessionID: "sess-1", AppID: "app-b", OUID: "ou-2"})
 	m.entities.EXPECT().GetEntitiesByIDs(mock.Anything, []string{"user-1"}).Return([]providers.Entity{}, nil).Once()
+	expectParticipants(m, []string{"app-a"}, appEntity("app-a"))
 	expectApp(m, "app-a", "App A")
 
 	resp, svcErr := svc.ListSessions(adminContext("ou-1", "org:session:view"), "user-1", "", 30, 0)
 
 	suite.Require().Nil(svcErr)
 	suite.Require().Len(resp.Sessions, 1)
-	suite.Empty(resp.Sessions[0].UserDisplayName, "a subject that can't be found gets no name")
-	suite.Equal([]participantResponse{{AppID: "app-a", OUID: "ou-1", AppName: "App A"}},
-		resp.Sessions[0].Participants)
+	suite.Empty(resp.Sessions[0].SubjectDisplayName, "a subject that can't be found gets no name")
+	suite.Equal([]participantResponse{
+		{AppID: "app-a", OUID: "ou-1", Type: providers.EntityCategoryApp, AppName: "App A"},
+	}, resp.Sessions[0].Participants)
 }
 
 // The system permission reaches every organization unit, whichever unit the token names.
@@ -2368,6 +2663,7 @@ func (suite *ServiceTestSuite) TestListOwnSessions_ScopedByTheTokensParticipant(
 		[]Session{listedSession("sess-1"), direct},
 		Participant{SessionID: "sess-1", AppID: "app-a", OUID: "ou-1", TokenFamilyID: "tfid-other"},
 		Participant{SessionID: "sess-2", AppID: "app-a", OUID: "ou-1", TokenFamilyID: "tfid-mine"})
+	expectParticipants(m, []string{"app-a"}, appEntity("app-a"))
 	expectApp(m, "app-a", "App A")
 
 	resp, svcErr := svc.ListOwnSessions(selfContext("tfid-mine"), 30, 0)
@@ -2380,9 +2676,30 @@ func (suite *ServiceTestSuite) TestListOwnSessions_ScopedByTheTokensParticipant(
 	suite.Equal(TypeDirect, resp.Sessions[1].Type)
 	suite.Require().NotNil(resp.Sessions[1].IsCurrent)
 	suite.True(*resp.Sessions[1].IsCurrent)
-	suite.Empty(resp.Sessions[1].UserDisplayName, "own sessions don't resolve the user's name")
+	suite.Empty(resp.Sessions[1].SubjectDisplayName, "own sessions don't resolve the user's name")
 	suite.Equal("App A", resp.Sessions[1].Participants[0].AppName)
 	suite.Empty(resp.Links)
+}
+
+// A user signed in to an agent sees the agent named in their own sessions.
+func (suite *ServiceTestSuite) TestListOwnSessions_NamesAgentParticipant() {
+	svc, m := suite.newService()
+	m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-mine").
+		Return(&Participant{SessionID: "sess-1", AppID: "agent-1", OUID: "ou-1"}, nil)
+	expectLivePage(m, false, "user-1", new("ou-1"), 30, 0, 1, []Session{listedSession("sess-1")},
+		Participant{SessionID: "sess-1", AppID: "agent-1", OUID: "ou-1", TokenFamilyID: "tfid-mine"})
+	expectParticipants(m, []string{"agent-1"}, agentEntity("agent-1", "Trip Planner"))
+	expectAgentTypeDisplay(m)
+	expectAgentLogo(m, "agent-1", "https://example.com/agent-1.png")
+
+	resp, svcErr := svc.ListOwnSessions(selfContext("tfid-mine"), 30, 0)
+
+	suite.Require().Nil(svcErr)
+	suite.Require().Len(resp.Sessions, 1)
+	suite.Equal([]participantResponse{{
+		AppID: "agent-1", OUID: "ou-1", Type: providers.EntityCategoryAgent, AppName: "Trip Planner",
+		AppLogoURL: "https://example.com/agent-1.png",
+	}}, resp.Sessions[0].Participants)
 }
 
 // A participant recorded under no organization unit sees only the sessions with a participant under none.
@@ -2430,6 +2747,722 @@ func (suite *ServiceTestSuite) TestListOwnSessions_Errors() {
 		m.store.EXPECT().CountLiveBySubject(mock.Anything, "user-1", new("ou-1"), mock.Anything).
 			Return(0, errors.New("db down"))
 		_, svcErr := svc.ListOwnSessions(selfContext("tfid-mine"), 30, 0)
+		suite.Equal(&tidcommon.InternalServerError, svcErr)
+	})
+}
+
+// --- Revoke through the session management API ---
+
+// expectDeleted sets up the deletes terminateSessions makes for one session, the participant delete returning
+// participants.
+func expectDeleted(m *serviceMocks, sessionID string, participants ...Participant) {
+	m.store.EXPECT().DeleteSession(mock.Anything, sessionID).Return(true, nil).Once()
+	m.store.EXPECT().Delete(mock.Anything, sessionID).Return(nil).Once()
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, sessionID).Return(participants, nil).Once()
+}
+
+// ssoSession is a live SSO session of user-1 with the given ID.
+func ssoSession(sessionID string) Session {
+	return Session{SessionID: sessionID, Type: TypeSSO, SubjectID: "user-1", State: StateActive}
+}
+
+func (suite *ServiceTestSuite) TestRevokeSession_RevokesFamiliesAndNotifies() {
+	revoker := NewCriteriaRevokerMock(suite.T())
+	svc, m, listener := suite.newServiceWithListener(revoker)
+	participants := []Participant{
+		{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"},
+		{SessionID: "sess-1", AppID: "app-2", TokenFamilyID: "tfid-b"},
+	}
+
+	m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+	runTx(m)
+	expectDeleted(m, "sess-1", participants...)
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(nil).Once()
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-b").Return(nil).Once()
+	listener.EXPECT().OnEvent(mock.Anything, terminatedEvent(TerminatedSession{
+		SessionID:    "sess-1",
+		SubjectID:    "user-1",
+		Participants: participants,
+		Reason:       TerminationReasonSessionRevocation,
+	})).Once()
+
+	ended, err := svc.revokeSession(context.Background(), "sess-1", "user-1", nil)
+
+	suite.Require().NoError(err)
+	suite.Require().Len(ended, 1)
+	suite.Equal("sess-1", ended[0].SessionID)
+	suite.Equal(participants, ended[0].Participants)
+	suite.True(ended[0].familiesRevoked)
+}
+
+// A missing, expired or ended session, or another subject's, is left as it is.
+func (suite *ServiceTestSuite) TestRevokeSession_RevokesNothingOutOfReach() {
+	expiredSession := liveStoreSession()
+	expiredSession.IdleExpiresAt = time.Now().Add(-time.Minute)
+	endedSession := liveStoreSession()
+	endedSession.State = "TERMINATED"
+	tests := []struct {
+		name  string
+		sess  *Session
+		owner string
+	}{
+		{"missing session", nil, ""},
+		{"expired session", expiredSession, ""},
+		{"ended session", endedSession, ""},
+		{"another subject's session", liveStoreSession(), "user-2"},
+	}
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			svc, m, revoker := suite.newServiceWithRevoker()
+			m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(tc.sess, nil)
+
+			ended, err := svc.revokeSession(context.Background(), "sess-1", tc.owner, nil)
+			suite.Require().NoError(err)
+			suite.Empty(ended)
+			m.tx.AssertNotCalled(suite.T(), "Transact", mock.Anything, mock.Anything)
+			revoker.AssertNotCalled(suite.T(), "RevokeTokenFamily", mock.Anything, mock.Anything)
+		})
+	}
+}
+
+// A session within its stored deadlines is listed, so it is revoked even past a timeout lowered since: its tokens
+// may still work, and only revoking its family stops them.
+func (suite *ServiceTestSuite) TestRevokeSession_RevokesAListedSessionPastTheTimeoutsInEffect() {
+	listed := func() *Session {
+		sess := liveStoreSession()
+		sess.IdleExpiresAt = time.Now().Add(time.Hour)
+		sess.AbsoluteExpiresAt = time.Now().Add(time.Hour)
+		return sess
+	}
+	idleSession := listed()
+	idleSession.LastActiveAt = time.Now().Add(-defaultIdleTimeout - time.Minute)
+	oldSession := listed()
+	oldSession.CreatedAt = time.Now().Add(-defaultAbsoluteTimeout - time.Minute)
+	for name, sess := range map[string]*Session{"past the idle timeout": idleSession,
+		"past the absolute timeout": oldSession} {
+		suite.Run(name, func() {
+			svc, m, revoker := suite.newServiceWithRevoker()
+			m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(sess, nil)
+			runTx(m)
+			expectDeleted(m, "sess-1", Participant{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"})
+			revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(nil).Once()
+
+			ended, err := svc.revokeSession(context.Background(), "sess-1", "", nil)
+			suite.Require().NoError(err)
+			suite.Require().Len(ended, 1)
+		})
+	}
+}
+
+// Under an organization unit the whole session ends when an application signed in to it under that unit, and
+// nothing is revoked otherwise. The unit is checked on a read inside the transaction, before the delete.
+func (suite *ServiceTestSuite) TestRevokeSession_UnderAnOU() {
+	participants := []Participant{
+		{SessionID: "sess-1", AppID: "app-1", OUID: "ou-1", TokenFamilyID: "tfid-a"},
+		{SessionID: "sess-1", AppID: "app-1", OUID: "ou-2", TokenFamilyID: "tfid-b"},
+	}
+	suite.Run("a participant under the unit", func() {
+		svc, m, revoker := suite.newServiceWithRevoker()
+		m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+		runTx(m)
+		m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).Return(participants, nil).Once()
+		expectDeleted(m, "sess-1", participants...)
+		revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(nil).Once()
+		revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-b").Return(nil).Once()
+
+		ended, err := svc.revokeSession(context.Background(), "sess-1", "", new("ou-2"))
+		suite.Require().NoError(err)
+		suite.Require().Len(ended, 1)
+		suite.Equal(participants, ended[0].Participants, "the whole session ends, with every participant")
+	})
+	suite.Run("no participant under the unit", func() {
+		svc, m, revoker := suite.newServiceWithRevoker()
+		m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+		runTx(m)
+		m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).Return(participants, nil).Once()
+
+		ended, err := svc.revokeSession(context.Background(), "sess-1", "", new("ou-3"))
+		suite.Require().NoError(err)
+		suite.Empty(ended)
+		m.store.AssertNotCalled(suite.T(), "DeleteSession", mock.Anything, mock.Anything)
+		revoker.AssertNotCalled(suite.T(), "RevokeTokenFamily", mock.Anything, mock.Anything)
+	})
+	suite.Run("participant read fails", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+		runTx(m)
+		m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).
+			Return(nil, errors.New("db down")).Once()
+
+		_, err := svc.revokeSession(context.Background(), "sess-1", "", new("ou-1"))
+
+		suite.Require().Error(err, "without the participants the unit can't be checked")
+		m.store.AssertNotCalled(suite.T(), "DeleteSession", mock.Anything, mock.Anything)
+	})
+}
+
+// A participant that joins after the unit check is among the rows the delete returns, so it is revoked too. The
+// delete returns rows in no set order, and the session lists them oldest first.
+func (suite *ServiceTestSuite) TestRevokeSession_RevokesAParticipantThatJoinedBeforeTheDelete() {
+	svc, m, revoker := suite.newServiceWithRevoker()
+	now := time.Now()
+	early := Participant{SessionID: "sess-1", AppID: "app-1", OUID: "ou-1", TokenFamilyID: "tfid-a",
+		FirstJoinedAt: now.Add(-time.Hour)}
+	late := Participant{SessionID: "sess-1", AppID: "app-2", OUID: "ou-1", TokenFamilyID: "tfid-late",
+		FirstJoinedAt: now}
+	m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+	runTx(m)
+	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).Return([]Participant{early}, nil).Once()
+	expectDeleted(m, "sess-1", late, early)
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(nil).Once()
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-late").Return(nil).Once()
+
+	ended, err := svc.revokeSession(context.Background(), "sess-1", "", new("ou-1"))
+
+	suite.Require().NoError(err)
+	suite.Require().Len(ended, 1)
+	suite.Equal([]Participant{early, late}, ended[0].Participants)
+}
+
+func (suite *ServiceTestSuite) TestRevokeSession_Errors() {
+	suite.Run("lookup fails", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(nil, errors.New("db down"))
+
+		_, err := svc.revokeSession(context.Background(), "sess-1", "", nil)
+
+		suite.Require().Error(err)
+		suite.Contains(err.Error(), "failed to load session for revocation")
+	})
+	suite.Run("revocation fails", func() {
+		svc, m, revoker := suite.newServiceWithRevoker()
+		m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+		runTx(m)
+		expectDeleted(m, "sess-1", Participant{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"})
+		revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(errors.New("deny list down"))
+
+		ended, err := svc.revokeSession(context.Background(), "sess-1", "", nil)
+
+		suite.Require().Error(err, "the transaction fails, so its deletes roll back")
+		suite.Contains(err.Error(), "failed to revoke session")
+		suite.Empty(ended)
+	})
+}
+
+// The subject's live sessions, SSO and direct, are revoked in one transaction. The store reads the sessions within
+// their stored deadlines, as the listing does.
+func (suite *ServiceTestSuite) TestRevokeBySubject_RevokesEveryLiveSession() {
+	svc, m, revoker := suite.newServiceWithRevoker()
+	direct := ssoSession("sess-2")
+	direct.Type = TypeDirect
+	m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.AnythingOfType("time.Time")).
+		Return([]Session{ssoSession("sess-1"), direct}, nil)
+	m.tx.EXPECT().Transact(mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) }).Once()
+	expectDeleted(m, "sess-1", Participant{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"})
+	expectDeleted(m, "sess-2", Participant{SessionID: "sess-2", AppID: "app-1", TokenFamilyID: "tfid-b"})
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(nil).Once()
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-b").Return(nil).Once()
+
+	ended, err := svc.revokeBySubject(context.Background(), "user-1", nil, "")
+	suite.Require().NoError(err)
+	suite.Require().Len(ended, 2)
+	suite.Equal("sess-1", ended[0].SessionID)
+	suite.Equal("sess-2", ended[1].SessionID)
+}
+
+// A revocation's response lists the participants the delete returns, so a failed participant delete fails it.
+func (suite *ServiceTestSuite) TestRevokeBySubject_ParticipantDeleteErrorFailsTheRevocation() {
+	svc, m, listener := suite.newServiceWithListener(nil)
+	m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).
+		Return([]Session{ssoSession("sess-1")}, nil)
+	runTx(m)
+	m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(true, nil).Once()
+	m.store.EXPECT().Delete(mock.Anything, "sess-1").Return(nil).Once()
+	m.store.EXPECT().DeleteBySessionID(mock.Anything, "sess-1").Return(nil, errors.New("db down")).Once()
+
+	_, err := svc.revokeBySubject(context.Background(), "user-1", nil, "")
+
+	suite.Require().Error(err)
+	listener.AssertNotCalled(suite.T(), "OnEvent", mock.Anything, mock.Anything)
+}
+
+func (suite *ServiceTestSuite) TestRevokeBySubject_ParticipantReadErrorUnderAnOUFailsBeforeDeletes() {
+	svc, m, listener := suite.newServiceWithListener(nil)
+	m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).
+		Return([]Session{ssoSession("sess-1")}, nil)
+	runTx(m)
+	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).Return(nil, errors.New("db down")).Once()
+	ouID := "ou-1"
+
+	_, err := svc.revokeBySubject(context.Background(), "user-1", &ouID, "")
+
+	suite.Require().Error(err, "the organization unit filter can't run without the list, so the sessions must stay")
+	m.store.AssertNotCalled(suite.T(), "DeleteSession", mock.Anything, mock.Anything)
+	listener.AssertNotCalled(suite.T(), "OnEvent", mock.Anything, mock.Anything)
+}
+
+func (suite *ServiceTestSuite) TestRevokeBySubject_KeepsTheGivenSession() {
+	svc, m, listener := suite.newServiceWithListener(nil)
+	m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).Return([]Session{
+		ssoSession("sess-1"),
+		ssoSession("sess-2"),
+	}, nil)
+	runTx(m)
+	participants := []Participant{{SessionID: "sess-2", AppID: "app-1", TokenFamilyID: "tfid-b"}}
+	expectDeleted(m, "sess-2", participants...)
+	listener.EXPECT().OnEvent(mock.Anything, terminatedEvent(TerminatedSession{
+		SessionID:    "sess-2",
+		SubjectID:    "user-1",
+		Participants: participants,
+		Reason:       TerminationReasonSessionRevocation,
+	})).Once()
+
+	ended, err := svc.revokeBySubject(context.Background(), "user-1", nil, "sess-1")
+	suite.Require().NoError(err)
+	suite.Require().Len(ended, 1)
+	suite.Equal("sess-2", ended[0].SessionID)
+	m.store.AssertNotCalled(suite.T(), "DeleteSession", mock.Anything, "sess-1")
+}
+
+// Under an organization unit only the sessions with an application signed in under it end.
+func (suite *ServiceTestSuite) TestRevokeBySubject_UnderAnOU() {
+	participants := []Participant{
+		{SessionID: "sess-1", AppID: "app-1", OUID: "ou-1", TokenFamilyID: "tfid-a"},
+		{SessionID: "sess-2", AppID: "app-1", OUID: "ou-1", TokenFamilyID: "tfid-b"},
+		{SessionID: "sess-2", AppID: "app-2", OUID: "ou-2", TokenFamilyID: "tfid-c"},
+		{SessionID: "sess-3", AppID: "app-2", OUID: "ou-2", TokenFamilyID: "tfid-d"},
+	}
+	svc, m, revoker := suite.newServiceWithRevoker()
+	m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).Return([]Session{
+		ssoSession("sess-1"), ssoSession("sess-2"), ssoSession("sess-3"),
+	}, nil)
+	runTx(m)
+	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1", "sess-2", "sess-3"}).
+		Return(participants, nil).Once()
+	expectDeleted(m, "sess-1", participants[0])
+	expectDeleted(m, "sess-2", participants[1], participants[2])
+	for _, tfid := range []string{"tfid-a", "tfid-b", "tfid-c"} {
+		revoker.EXPECT().RevokeTokenFamily(mock.Anything, tfid).Return(nil).Once()
+	}
+
+	ended, err := svc.revokeBySubject(context.Background(), "user-1", new("ou-1"), "")
+	suite.Require().NoError(err)
+	suite.Len(ended, 2)
+	m.store.AssertNotCalled(suite.T(), "DeleteSession", mock.Anything, "sess-3")
+}
+
+func (suite *ServiceTestSuite) TestRevokeBySubject_NothingToRevoke() {
+	suite.Run("no sessions", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).Return([]Session{}, nil)
+		ended, err := svc.revokeBySubject(context.Background(), "user-1", new("ou-1"), "")
+		suite.Require().NoError(err)
+		suite.Empty(ended)
+		m.tx.AssertNotCalled(suite.T(), "Transact", mock.Anything, mock.Anything)
+	})
+	suite.Run("only the kept session", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).
+			Return([]Session{ssoSession("sess-1")}, nil)
+		ended, err := svc.revokeBySubject(context.Background(), "user-1", nil, "sess-1")
+		suite.Require().NoError(err)
+		suite.Empty(ended)
+		m.tx.AssertNotCalled(suite.T(), "Transact", mock.Anything, mock.Anything)
+	})
+}
+
+func (suite *ServiceTestSuite) TestRevokeBySubject_Errors() {
+	suite.Run("listing sessions fails", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).Return(nil, errors.New("db down"))
+		_, err := svc.revokeBySubject(context.Background(), "user-1", nil, "")
+		suite.Require().Error(err)
+	})
+	suite.Run("transaction fails", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).
+			Return([]Session{ssoSession("sess-1")}, nil)
+		runTx(m)
+		m.store.EXPECT().DeleteSession(mock.Anything, "sess-1").Return(false, errors.New("db down"))
+		_, err := svc.revokeBySubject(context.Background(), "user-1", nil, "")
+		suite.Require().Error(err)
+		suite.Contains(err.Error(), "failed to revoke subject sessions")
+	})
+}
+
+// An administrator holding the system permission reaches every session. One holding only the org permission
+// revokes within the organization unit its token names, and is refused when the token names none.
+func (suite *ServiceTestSuite) TestRevokeSessionAPI_ConfinesToTheTokenOU() {
+	suite.Run("system permission", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+		runTx(m)
+		expectDeleted(m, "sess-1")
+		expectUserDisplay(m, "Alice")
+
+		resp, svcErr := svc.RevokeSession(adminContext("ou-1", "system"), "sess-1")
+
+		suite.Require().Nil(svcErr)
+		suite.Require().Len(resp.Sessions, 1)
+		suite.Equal("sess-1", resp.Sessions[0].ID)
+		suite.Equal("Alice", resp.Sessions[0].SubjectDisplayName)
+	})
+	suite.Run("org permission under a unit", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+		runTx(m)
+		m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).
+			Return([]Participant{{SessionID: "sess-1", OUID: "ou-2"}}, nil)
+
+		resp, svcErr := svc.RevokeSession(adminContext("ou-1", "org:session:delete"), "sess-1")
+
+		suite.Nil(svcErr, "a session out of reach is not an error, as a gone one is not")
+		suite.Require().NotNil(resp)
+		suite.Empty(resp.Sessions)
+		m.store.AssertNotCalled(suite.T(), "DeleteSession", mock.Anything, mock.Anything)
+	})
+	suite.Run("org permission without a unit", func() {
+		svc, _ := suite.newService()
+		resp, svcErr := svc.RevokeSession(adminContext("", "org:session:delete"), "sess-1")
+		suite.Equal(&tidcommon.ErrorUnauthorized, svcErr)
+		suite.Nil(resp)
+	})
+	suite.Run("store error", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(nil, errors.New("db down"))
+		_, svcErr := svc.RevokeSession(adminContext("", "system"), "sess-1")
+		suite.Equal(&tidcommon.InternalServerError, svcErr)
+	})
+}
+
+// The response shows each participant's credentials and how it was asked to sign out: as the listener recorded,
+// or not supported for an application no listener asked.
+func (suite *ServiceTestSuite) TestRevokeSessionAPI_ReportsWhatEndingItDidForEachApplication() {
+	revoker := NewCriteriaRevokerMock(suite.T())
+	svc, m, listener := suite.newServiceWithListener(revoker)
+	m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+	runTx(m)
+	expectDeleted(m, "sess-1",
+		Participant{SessionID: "sess-1", AppID: "app-1", TokenFamilyID: "tfid-a"},
+		Participant{SessionID: "sess-1", AppID: "app-2", TokenFamilyID: "tfid-b"},
+		Participant{SessionID: "sess-1", AppID: "app-3"})
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, mock.Anything).Return(nil).Times(3)
+	listener.EXPECT().OnEvent(mock.Anything, mock.Anything).Run(func(_ context.Context, ended TerminatedSession) {
+		ended.Notifications.Record("app-1", NotificationStatusRequested, NotificationChannelBackchannelLogout)
+		ended.Notifications.Record("app-2", NotificationStatusFailed, NotificationChannelBackchannelLogout)
+	}).Once()
+	expectUserDisplay(m, "Alice")
+	expectParticipants(m, []string{"app-1", "app-2", "app-3"}, appEntity("app-1"), appEntity("app-2"),
+		appEntity("app-3"))
+	expectApp(m, "app-1", "App One")
+	expectApp(m, "app-2", "App Two")
+	expectApp(m, "app-3", "App Three")
+
+	resp, svcErr := svc.RevokeSession(adminContext("", "system"), "sess-1")
+
+	suite.Require().Nil(svcErr)
+	suite.Require().Len(resp.Sessions, 1)
+	got := resp.Sessions[0]
+	suite.Nil(got.IsCurrent)
+	wants := []participantResponse{
+		{AppID: "app-1", AppName: "App One", Credentials: credentialsRevoked,
+			Notification: NotificationStatusRequested, Channel: NotificationChannelBackchannelLogout},
+		{AppID: "app-2", AppName: "App Two", Credentials: credentialsRevoked,
+			Notification: NotificationStatusFailed, Channel: NotificationChannelBackchannelLogout},
+		{AppID: "app-3", AppName: "App Three", Credentials: credentialsNoneHeld,
+			Notification: NotificationStatusNotSupported},
+	}
+	suite.Require().Len(got.Participants, len(wants))
+	for i, want := range wants {
+		p := got.Participants[i]
+		suite.Equal(want.AppID, p.AppID)
+		suite.Equal(want.AppName, p.AppName)
+		suite.Equal(want.Credentials, p.Credentials, want.AppID)
+		suite.Equal(want.Notification, p.Notification, want.AppID)
+		suite.Equal(want.Channel, p.Channel, want.AppID)
+	}
+
+	body, err := json.Marshal(resp)
+	suite.Require().NoError(err)
+	suite.Contains(string(body), `"credentials":"revoked","notification":"requested","channel":"backchannel_logout"`)
+	suite.Contains(string(body), `"credentials":"none_held","notification":"not_supported"}`)
+}
+
+// An administrator confined to an organization unit sees only the applications signed in under it, though the
+// whole session ends.
+func (suite *ServiceTestSuite) TestRevokeSessionAPI_ShowsOnlyTheParticipantsUnderTheTokenOU() {
+	svc, m := suite.newService()
+	revoker := NewCriteriaRevokerMock(suite.T())
+	svc.criteriaRevoker = revoker
+	svc.familiesEnforced = true
+	m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+	runTx(m)
+	participants := []Participant{
+		{SessionID: "sess-1", AppID: "app-1", OUID: "ou-1", TokenFamilyID: "tfid-a"},
+		{SessionID: "sess-1", AppID: "app-2", OUID: "ou-2", TokenFamilyID: "tfid-b"},
+	}
+	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).Return(participants, nil).Once()
+	expectDeleted(m, "sess-1", participants...)
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(nil).Once()
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-b").Return(nil).Once()
+	expectUserDisplay(m, "Alice")
+	expectParticipants(m, []string{"app-1"}, appEntity("app-1"))
+	expectApp(m, "app-1", "App One")
+
+	resp, svcErr := svc.RevokeSession(adminContext("ou-1", "org:session:delete"), "sess-1")
+
+	suite.Require().Nil(svcErr)
+	suite.Require().Len(resp.Sessions, 1)
+	suite.Require().Len(resp.Sessions[0].Participants, 1)
+	got := resp.Sessions[0].Participants[0]
+	suite.Equal("app-1", got.AppID)
+	suite.Equal(credentialsRevoked, got.Credentials)
+	suite.Equal(NotificationStatusNotSupported, got.Notification, "without a listener no application is asked")
+}
+
+// With token revocation off, the families are still revoked, so the tokens stop once it's turned on. Until then
+// OAuth accepts them, so each application reports none_held.
+func (suite *ServiceTestSuite) TestRevokeSessionAPI_RevocationOffStillRevokesFamilies() {
+	svc, m := suite.newService()
+	revoker := NewCriteriaRevokerMock(suite.T())
+	svc.criteriaRevoker = revoker
+	m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+	runTx(m)
+	participant := Participant{SessionID: "sess-1", AppID: "app-1", OUID: "ou-1", TokenFamilyID: "tfid-a"}
+	m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1"}).Return([]Participant{participant}, nil).Once()
+	expectDeleted(m, "sess-1", participant)
+	revoker.EXPECT().RevokeTokenFamily(mock.Anything, "tfid-a").Return(nil).Once()
+	expectUserDisplay(m, "Alice")
+	expectParticipants(m, []string{"app-1"}, appEntity("app-1"))
+	expectApp(m, "app-1", "App One")
+
+	resp, svcErr := svc.RevokeSession(adminContext("ou-1", "org:session:delete"), "sess-1")
+
+	suite.Require().Nil(svcErr)
+	suite.Require().Len(resp.Sessions, 1)
+	suite.Require().Len(resp.Sessions[0].Participants, 1)
+	suite.Equal(credentialsNoneHeld, resp.Sessions[0].Participants[0].Credentials)
+}
+
+// A revocation names an agent participant as the listings do.
+func (suite *ServiceTestSuite) TestRevokeSessionAPI_NamesAgentParticipant() {
+	svc, m := suite.newService()
+	m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(liveStoreSession(), nil)
+	runTx(m)
+	expectDeleted(m, "sess-1", Participant{SessionID: "sess-1", AppID: "agent-1"})
+	expectUserDisplay(m, "Alice")
+	expectParticipants(m, []string{"agent-1"}, agentEntity("agent-1", "Trip Planner"))
+	expectAgentTypeDisplay(m)
+	expectAgentLogo(m, "agent-1", "https://example.com/agent-1.png")
+
+	resp, svcErr := svc.RevokeSession(adminContext("", "system"), "sess-1")
+
+	suite.Require().Nil(svcErr)
+	suite.Require().Len(resp.Sessions, 1)
+	suite.Require().Len(resp.Sessions[0].Participants, 1)
+	got := resp.Sessions[0].Participants[0]
+	suite.Equal(providers.EntityCategoryAgent, got.Type)
+	suite.Equal("Trip Planner", got.AppName)
+	suite.Equal("https://example.com/agent-1.png", got.AppLogoURL)
+}
+
+func (suite *ServiceTestSuite) TestRevokeUserSessionsAPI() {
+	suite.Run("revoked", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).
+			Return([]Session{ssoSession("sess-1"), ssoSession("sess-2")}, nil)
+		runTx(m)
+		expectDeleted(m, "sess-1")
+		expectDeleted(m, "sess-2")
+		expectUserDisplay(m, "Bob")
+
+		resp, svcErr := svc.RevokeUserSessions(adminContext("", "system"), " user-1 ")
+
+		suite.Require().Nil(svcErr)
+		suite.Require().Len(resp.Sessions, 2)
+		suite.Equal("sess-1", resp.Sessions[0].ID)
+		suite.Equal("sess-2", resp.Sessions[1].ID)
+		suite.Equal("Bob", resp.Sessions[1].SubjectDisplayName)
+	})
+	suite.Run("none to revoke", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).Return([]Session{}, nil)
+		resp, svcErr := svc.RevokeUserSessions(adminContext("", "system"), "user-1")
+		suite.Require().Nil(svcErr)
+		suite.NotNil(resp.Sessions)
+		suite.Empty(resp.Sessions)
+	})
+	suite.Run("missing userId", func() {
+		svc, m := suite.newService()
+		_, svcErr := svc.RevokeUserSessions(adminContext("", "system"), " ")
+		suite.Equal(&ErrorMissingUserID, svcErr)
+		m.store.AssertNotCalled(suite.T(), "ListAllLiveBySubject", mock.Anything, mock.Anything, mock.Anything)
+	})
+	suite.Run("org permission without a unit", func() {
+		svc, _ := suite.newService()
+		_, svcErr := svc.RevokeUserSessions(adminContext("", "org:session:delete"), "user-1")
+		suite.Equal(&tidcommon.ErrorUnauthorized, svcErr)
+	})
+	suite.Run("store error", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).Return(nil, errors.New("db down"))
+		_, svcErr := svc.RevokeUserSessions(adminContext("", "system"), "user-1")
+		suite.Equal(&tidcommon.InternalServerError, svcErr)
+	})
+}
+
+// The caller revokes only a session its own list shows: one with an application signed in under the unit
+// its own sign-in was recorded under. Any other is left as it is, without an error.
+func (suite *ServiceTestSuite) TestRevokeOwnSessionAPI() {
+	mine := &Participant{SessionID: "sess-1", AppID: "app-1", OUID: "ou-1", TokenFamilyID: "tfid-mine"}
+	other := &Session{SessionID: "sess-2", SubjectID: "user-1", State: StateActive}
+	suite.Run("revoked", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-mine").Return(mine, nil)
+		m.store.EXPECT().GetByID(mock.Anything, "sess-2").Return(other, nil)
+		runTx(m)
+		theirs := Participant{SessionID: "sess-2", AppID: "app-1", OUID: "ou-1"}
+		m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-2"}).Return([]Participant{theirs}, nil)
+		expectDeleted(m, "sess-2", theirs)
+		expectParticipants(m, []string{"app-1"}, appEntity("app-1"))
+		expectApp(m, "app-1", "App One")
+
+		resp, svcErr := svc.RevokeOwnSession(selfContext("tfid-mine"), "sess-2")
+
+		suite.Require().Nil(svcErr)
+		suite.Require().Len(resp.Sessions, 1)
+		got := resp.Sessions[0]
+		suite.Equal("sess-2", got.ID)
+		suite.Empty(got.SubjectDisplayName, "the caller's own sessions carry no display name")
+		suite.Require().NotNil(got.IsCurrent)
+		suite.False(*got.IsCurrent)
+	})
+	suite.Run("another user's", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-mine").Return(mine, nil)
+		m.store.EXPECT().GetByID(mock.Anything, "sess-2").Return(&Session{SessionID: "sess-2",
+			SubjectID: "user-2", State: StateActive}, nil)
+		resp, svcErr := svc.RevokeOwnSession(selfContext("tfid-mine"), "sess-2")
+		suite.Nil(svcErr)
+		suite.Empty(resp.Sessions)
+		m.tx.AssertNotCalled(suite.T(), "Transact", mock.Anything, mock.Anything)
+	})
+	suite.Run("token family no session holds", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-gone").Return(nil, nil)
+		resp, svcErr := svc.RevokeOwnSession(selfContext("tfid-gone"), "sess-1")
+		suite.Nil(svcErr)
+		suite.NotNil(resp.Sessions)
+		suite.Empty(resp.Sessions)
+		m.store.AssertNotCalled(suite.T(), "GetByID", mock.Anything, mock.Anything)
+	})
+	suite.Run("no token family", func() {
+		svc, m := suite.newService()
+		resp, svcErr := svc.RevokeOwnSession(selfContext(""), "sess-1")
+		suite.Nil(svcErr)
+		suite.Empty(resp.Sessions)
+		m.store.AssertNotCalled(suite.T(), "GetByID", mock.Anything, mock.Anything)
+	})
+	suite.Run("participant read fails", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-mine").
+			Return(nil, errors.New("db down"))
+		_, svcErr := svc.RevokeOwnSession(selfContext("tfid-mine"), "sess-1")
+		suite.Equal(&tidcommon.InternalServerError, svcErr)
+	})
+	suite.Run("revocation fails", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-mine").Return(mine, nil)
+		m.store.EXPECT().GetByID(mock.Anything, "sess-1").Return(nil, errors.New("db down"))
+		_, svcErr := svc.RevokeOwnSession(selfContext("tfid-mine"), "sess-1")
+		suite.Equal(&tidcommon.InternalServerError, svcErr)
+	})
+}
+
+func (suite *ServiceTestSuite) TestRevokeOwnSessionsAPI() {
+	mine := &Participant{SessionID: "sess-1", AppID: "app-1", OUID: "ou-1", TokenFamilyID: "tfid-mine"}
+	sessions := []Session{ssoSession("sess-1"), ssoSession("sess-2")}
+	suite.Run("all under the caller's unit", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-mine").Return(mine, nil)
+		m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).
+			Return(slices.Clone(sessions), nil)
+		runTx(m)
+		elsewhere := Participant{SessionID: "sess-1", AppID: "app-9", OUID: "ou-2"}
+		second := Participant{SessionID: "sess-2", AppID: "app-1", OUID: "ou-1"}
+		m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-1", "sess-2"}).
+			Return([]Participant{*mine, elsewhere, second}, nil)
+		expectDeleted(m, "sess-1", *mine, elsewhere)
+		expectDeleted(m, "sess-2", second)
+		expectParticipants(m, []string{"app-1"}, appEntity("app-1"))
+		expectApp(m, "app-1", "App One")
+
+		resp, svcErr := svc.RevokeOwnSessions(selfContext("tfid-mine"), false)
+
+		suite.Require().Nil(svcErr)
+		suite.Require().Len(resp.Sessions, 2)
+		suite.True(*resp.Sessions[0].IsCurrent, "the session the caller's token came from ends too")
+		suite.False(*resp.Sessions[1].IsCurrent)
+		suite.Require().Len(resp.Sessions[0].Participants, 1, "only the applications under the caller's unit")
+		suite.Equal("app-1", resp.Sessions[0].Participants[0].AppID)
+	})
+	suite.Run("excluding the current session", func() {
+		svc, m, listener := suite.newServiceWithListener(nil)
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-mine").Return(mine, nil)
+		m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).
+			Return(slices.Clone(sessions), nil)
+		runTx(m)
+		second := Participant{SessionID: "sess-2", AppID: "app-1", OUID: "ou-1"}
+		m.store.EXPECT().ListBySessionIDs(mock.Anything, []string{"sess-2"}).Return([]Participant{second}, nil)
+		expectDeleted(m, "sess-2", second)
+		expectParticipants(m, []string{"app-1"}, appEntity("app-1"))
+		expectApp(m, "app-1", "App One")
+		// Only the revoked session is announced, so the kept one's applications get no logout.
+		listener.EXPECT().OnEvent(mock.Anything, mock.MatchedBy(func(ended TerminatedSession) bool {
+			return ended.SessionID == "sess-2" && ended.Reason == TerminationReasonSessionRevocation
+		})).Once()
+
+		resp, svcErr := svc.RevokeOwnSessions(selfContext("tfid-mine"), true)
+
+		suite.Require().Nil(svcErr)
+		suite.Require().Len(resp.Sessions, 1)
+		suite.Equal("sess-2", resp.Sessions[0].ID)
+		suite.False(*resp.Sessions[0].IsCurrent)
+		m.store.AssertNotCalled(suite.T(), "DeleteSession", mock.Anything, "sess-1")
+	})
+	suite.Run("a token no session holds sees nothing to revoke", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-gone").Return(nil, nil)
+		resp, svcErr := svc.RevokeOwnSessions(selfContext("tfid-gone"), false)
+		suite.Nil(svcErr)
+		suite.Empty(resp.Sessions)
+		m.store.AssertNotCalled(suite.T(), "ListAllLiveBySubject", mock.Anything, mock.Anything, mock.Anything)
+	})
+	suite.Run("excludeCurrent with a token no session holds", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-gone").Return(nil, nil)
+		resp, svcErr := svc.RevokeOwnSessions(selfContext("tfid-gone"), true)
+		suite.Equal(&ErrorCurrentSessionUnknown, svcErr)
+		suite.Nil(resp)
+	})
+	suite.Run("excludeCurrent without a token family", func() {
+		svc, _ := suite.newService()
+		_, svcErr := svc.RevokeOwnSessions(selfContext(""), true)
+		suite.Equal(&ErrorCurrentSessionUnknown, svcErr)
+	})
+	suite.Run("participant read fails", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-mine").
+			Return(nil, errors.New("db down"))
+		_, svcErr := svc.RevokeOwnSessions(selfContext("tfid-mine"), false)
+		suite.Equal(&tidcommon.InternalServerError, svcErr)
+	})
+	suite.Run("revocation fails", func() {
+		svc, m := suite.newService()
+		m.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-mine").Return(mine, nil)
+		m.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).Return(nil, errors.New("db down"))
+		_, svcErr := svc.RevokeOwnSessions(selfContext("tfid-mine"), false)
 		suite.Equal(&tidcommon.InternalServerError, svcErr)
 	})
 }

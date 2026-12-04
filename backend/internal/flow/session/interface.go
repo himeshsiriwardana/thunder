@@ -24,12 +24,18 @@ type sessionStore interface {
 	// GetByExecutionID fetches the session established by the given flow execution, or (nil, nil)
 	// when that execution has not established one.
 	GetByExecutionID(ctx context.Context, flowExecutionID string) (*Session, error)
+	// GetByID fetches a session, SSO or direct, by its id, the sid its tokens carry. It returns (nil, nil)
+	// when no session matches; liveness checks are the caller's responsibility.
+	GetByID(ctx context.Context, sessionID string) (*Session, error)
 	// ListBySubject returns every session belonging to the subject, SSO and direct.
 	ListBySubject(ctx context.Context, subjectID string) ([]Session, error)
 	// ListLiveBySubject returns one page of the subject's live sessions at now, SSO and direct, most recently
 	// active first. A non-nil ouID keeps only the sessions with an application signed in under it.
 	ListLiveBySubject(ctx context.Context, subjectID string, ouID *string, now time.Time, limit, offset int) (
 		[]Session, error)
+	// ListAllLiveBySubject returns every live session of the subject, SSO and direct: active and within both stored
+	// deadlines at now.
+	ListAllLiveBySubject(ctx context.Context, subjectID string, now time.Time) ([]Session, error)
 	// CountLiveBySubject counts the subject's live sessions at now, under ouID when it is not nil.
 	CountLiveBySubject(ctx context.Context, subjectID string, ouID *string, now time.Time) (int, error)
 	// ListLiveByApp returns one page of the live sessions at now that the application has joined, SSO and
@@ -77,12 +83,20 @@ type sessionStore interface {
 	// ListBySessionIDs returns the participants of all the given sessions, each session's
 	// participants oldest first.
 	ListBySessionIDs(ctx context.Context, sessionIDs []string) ([]Participant, error)
-	// DeleteBySessionID removes all participants of a session.
-	DeleteBySessionID(ctx context.Context, sessionID string) error
+	// DeleteBySessionID removes all participants of a session and returns the ones it removed.
+	DeleteBySessionID(ctx context.Context, sessionID string) ([]Participant, error)
 	// ListByAppID returns every participation of the application, across sessions, oldest first.
 	ListByAppID(ctx context.Context, appID string) ([]Participant, error)
 	// DeleteParticipant removes one application's participation in one session under one organization unit.
 	DeleteParticipant(ctx context.Context, sessionID, appID, ouID string) error
+}
+
+// NotificationRecorderInterface takes, for one terminated session, how each participating application was asked to sign
+// the subject out.
+type NotificationRecorderInterface interface {
+	// Record notes the status for the application, with the channel the request went through, or none when
+	// nothing was sent.
+	Record(appID string, status NotificationStatus, channel NotificationChannel)
 }
 
 // applicationProvider reads the applications shown with each session. The application service satisfies it.

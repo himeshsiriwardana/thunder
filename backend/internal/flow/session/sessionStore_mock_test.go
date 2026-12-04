@@ -375,20 +375,31 @@ func (_c *sessionStoreMock_Delete_Call) RunAndReturn(run func(ctx context.Contex
 }
 
 // DeleteBySessionID provides a mock function for the type sessionStoreMock
-func (_mock *sessionStoreMock) DeleteBySessionID(ctx context.Context, sessionID string) error {
+func (_mock *sessionStoreMock) DeleteBySessionID(ctx context.Context, sessionID string) ([]Participant, error) {
 	ret := _mock.Called(ctx, sessionID)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DeleteBySessionID")
 	}
 
-	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) error); ok {
+	var r0 []Participant
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) ([]Participant, error)); ok {
+		return returnFunc(ctx, sessionID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) []Participant); ok {
 		r0 = returnFunc(ctx, sessionID)
 	} else {
-		r0 = ret.Error(0)
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]Participant)
+		}
 	}
-	return r0
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, sessionID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
 }
 
 // sessionStoreMock_DeleteBySessionID_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteBySessionID'
@@ -421,12 +432,12 @@ func (_c *sessionStoreMock_DeleteBySessionID_Call) Run(run func(ctx context.Cont
 	return _c
 }
 
-func (_c *sessionStoreMock_DeleteBySessionID_Call) Return(err error) *sessionStoreMock_DeleteBySessionID_Call {
-	_c.Call.Return(err)
+func (_c *sessionStoreMock_DeleteBySessionID_Call) Return(participants []Participant, err error) *sessionStoreMock_DeleteBySessionID_Call {
+	_c.Call.Return(participants, err)
 	return _c
 }
 
-func (_c *sessionStoreMock_DeleteBySessionID_Call) RunAndReturn(run func(ctx context.Context, sessionID string) error) *sessionStoreMock_DeleteBySessionID_Call {
+func (_c *sessionStoreMock_DeleteBySessionID_Call) RunAndReturn(run func(ctx context.Context, sessionID string) ([]Participant, error)) *sessionStoreMock_DeleteBySessionID_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -776,6 +787,74 @@ func (_c *sessionStoreMock_GetByHandle_Call) RunAndReturn(run func(ctx context.C
 	return _c
 }
 
+// GetByID provides a mock function for the type sessionStoreMock
+func (_mock *sessionStoreMock) GetByID(ctx context.Context, sessionID string) (*Session, error) {
+	ret := _mock.Called(ctx, sessionID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetByID")
+	}
+
+	var r0 *Session
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (*Session, error)); ok {
+		return returnFunc(ctx, sessionID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) *Session); ok {
+		r0 = returnFunc(ctx, sessionID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*Session)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, sessionID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// sessionStoreMock_GetByID_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetByID'
+type sessionStoreMock_GetByID_Call struct {
+	*mock.Call
+}
+
+// GetByID is a helper method to define mock.On call
+//   - ctx context.Context
+//   - sessionID string
+func (_e *sessionStoreMock_Expecter) GetByID(ctx any, sessionID any) *sessionStoreMock_GetByID_Call {
+	return &sessionStoreMock_GetByID_Call{Call: _e.mock.On("GetByID", ctx, sessionID)}
+}
+
+func (_c *sessionStoreMock_GetByID_Call) Run(run func(ctx context.Context, sessionID string)) *sessionStoreMock_GetByID_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *sessionStoreMock_GetByID_Call) Return(session *Session, err error) *sessionStoreMock_GetByID_Call {
+	_c.Call.Return(session, err)
+	return _c
+}
+
+func (_c *sessionStoreMock_GetByID_Call) RunAndReturn(run func(ctx context.Context, sessionID string) (*Session, error)) *sessionStoreMock_GetByID_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GetSubjectParticipantByTokenFamily provides a mock function for the type sessionStoreMock
 func (_mock *sessionStoreMock) GetSubjectParticipantByTokenFamily(ctx context.Context, subjectID string, tokenFamilyID string) (*Participant, error) {
 	ret := _mock.Called(ctx, subjectID, tokenFamilyID)
@@ -846,6 +925,80 @@ func (_c *sessionStoreMock_GetSubjectParticipantByTokenFamily_Call) Return(parti
 }
 
 func (_c *sessionStoreMock_GetSubjectParticipantByTokenFamily_Call) RunAndReturn(run func(ctx context.Context, subjectID string, tokenFamilyID string) (*Participant, error)) *sessionStoreMock_GetSubjectParticipantByTokenFamily_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListAllLiveBySubject provides a mock function for the type sessionStoreMock
+func (_mock *sessionStoreMock) ListAllLiveBySubject(ctx context.Context, subjectID string, now time.Time) ([]Session, error) {
+	ret := _mock.Called(ctx, subjectID, now)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListAllLiveBySubject")
+	}
+
+	var r0 []Session
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, time.Time) ([]Session, error)); ok {
+		return returnFunc(ctx, subjectID, now)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, time.Time) []Session); ok {
+		r0 = returnFunc(ctx, subjectID, now)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]Session)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, time.Time) error); ok {
+		r1 = returnFunc(ctx, subjectID, now)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// sessionStoreMock_ListAllLiveBySubject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListAllLiveBySubject'
+type sessionStoreMock_ListAllLiveBySubject_Call struct {
+	*mock.Call
+}
+
+// ListAllLiveBySubject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - subjectID string
+//   - now time.Time
+func (_e *sessionStoreMock_Expecter) ListAllLiveBySubject(ctx any, subjectID any, now any) *sessionStoreMock_ListAllLiveBySubject_Call {
+	return &sessionStoreMock_ListAllLiveBySubject_Call{Call: _e.mock.On("ListAllLiveBySubject", ctx, subjectID, now)}
+}
+
+func (_c *sessionStoreMock_ListAllLiveBySubject_Call) Run(run func(ctx context.Context, subjectID string, now time.Time)) *sessionStoreMock_ListAllLiveBySubject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 time.Time
+		if args[2] != nil {
+			arg2 = args[2].(time.Time)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *sessionStoreMock_ListAllLiveBySubject_Call) Return(sessions []Session, err error) *sessionStoreMock_ListAllLiveBySubject_Call {
+	_c.Call.Return(sessions, err)
+	return _c
+}
+
+func (_c *sessionStoreMock_ListAllLiveBySubject_Call) RunAndReturn(run func(ctx context.Context, subjectID string, now time.Time) ([]Session, error)) *sessionStoreMock_ListAllLiveBySubject_Call {
 	_c.Call.Return(run)
 	return _c
 }
