@@ -59,7 +59,8 @@ func (suite *SessionExecutorTestSuite) saveAuthnMock() *managermock.AuthnProvide
 	m := managermock.NewAuthnProviderManagerMock(suite.T())
 	resolved := authenticatedAuthUser()
 	m.On("GetEntityReference", mock.Anything, mock.Anything).
-		Return(resolved, &providers.EntityReference{EntityID: "user-1", OUID: "ou-1", EntityType: "person"}, nil).
+		Return(resolved, &providers.EntityReference{EntityID: "user-1", EntityCategory: "user", OUID: "ou-1",
+			EntityType: "person"}, nil).
 		Maybe()
 	return m
 }
@@ -126,6 +127,7 @@ func (suite *SessionExecutorTestSuite) TestFreshSave() {
 
 	// The executor resolved the subject and handed the service a complete save input.
 	suite.Equal("user-1", in.SubjectID)
+	suite.Equal(providers.EntityCategoryUser, in.SubjectCategory)
 	suite.Equal("flow-1", in.FlowID)
 	suite.Equal(3, in.FlowVersion)
 	suite.Equal("exec-1", in.ExecutionID)
@@ -862,6 +864,30 @@ func (suite *SessionExecutorTestSuite) TestFreshSave_SkippedClearsCarriedSession
 	suite.Empty(published)
 }
 
+// TestFreshSave_EndedSessionDropsItsIDAndFamily covers a save into a session that ended after an earlier node joined
+// it: the grant takes this join's family and no session id.
+func (suite *SessionExecutorTestSuite) TestFreshSave_EndedSessionDropsItsIDAndFamily() {
+	sso := sessionmock.NewServiceMock(suite.T())
+	var in session.SaveCheckpointInput
+	sso.EXPECT().SaveCheckpoint(mock.Anything, mock.Anything).
+		Run(func(_ context.Context, saveIn session.SaveCheckpointInput) { in = saveIn }).
+		Return(session.SaveCheckpointResult{Ended: true}, nil)
+	exec := suite.newExecutor(sso, suite.saveAuthnMock())
+	ctx := freshCtx()
+	ctx.RuntimeData[common.RuntimeKeySSOSessionID] = "sess-ended"
+	ctx.RuntimeData[common.RuntimeKeyTokenFamilyID] = "tfid-earlier"
+
+	resp, err := exec.Execute(ctx)
+	suite.Require().NoError(err)
+
+	sessionID, present := resp.RuntimeData[common.RuntimeKeySSOSessionID]
+	suite.True(present, "the key must be republished so the merge overwrites the carried value")
+	suite.Empty(sessionID)
+	suite.NotEmpty(in.TokenFamilyID)
+	suite.Equal(in.TokenFamilyID, resp.RuntimeData[common.RuntimeKeyTokenFamilyID],
+		"the grant takes the family this join offered")
+}
+
 // TestFreshSave_TokenFamily covers the family each join offers and the one its grant carries.
 func (suite *SessionExecutorTestSuite) TestFreshSave_TokenFamily() {
 	held := session.SaveCheckpointResult{Handle: "handle-abc", TokenFamilyID: "tfid-held"}
@@ -929,4 +955,15 @@ func (suite *SessionExecutorTestSuite) TestSSOLoad_PublishesTheParticipantsToken
 	suite.Require().NoError(err)
 
 	suite.Equal("tfid-held", resp.RuntimeData[common.RuntimeKeyTokenFamilyID])
+}
+
+// TestSanitizeSnapshotRuntimeData_DropsTheUserARequestNames verifies the user a CIBA request names never enters
+// a snapshot, so a later sign-in that reuses the session is not held to that request's user.
+func (suite *SessionExecutorTestSuite) TestSanitizeSnapshotRuntimeData_DropsTheUserARequestNames() {
+	sanitized := sanitizeSnapshotRuntimeData(map[string]string{
+		common.RuntimeKeyRequestedSubjectID: "user-123", "keep_me": "value",
+	})
+
+	suite.NotContains(sanitized, common.RuntimeKeyRequestedSubjectID)
+	suite.Equal("value", sanitized["keep_me"])
 }

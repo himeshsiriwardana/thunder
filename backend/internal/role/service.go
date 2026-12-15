@@ -43,6 +43,10 @@ const loggerComponentName = "RoleMgtService"
 type RoleServiceInterface interface {
 	GetRoleList(ctx context.Context, limit, offset int, filters map[string]interface{}) (
 		*RoleList, *tidcommon.ServiceError)
+	// GetOrganizationRoleList lists the roles for the organization view. On a deployment that serves
+	// projects it leaves out the roles of a project unless includeAll is set.
+	GetOrganizationRoleList(ctx context.Context, limit, offset int, filters map[string]interface{},
+		includeAll bool) (*RoleList, *tidcommon.ServiceError)
 	GetRoleListByProject(ctx context.Context, projectID string, limit, offset int,
 		filters map[string]interface{}) (*RoleList, *tidcommon.ServiceError)
 	// ProjectHasRoles reports whether any role, runtime or declared, belongs to the project.
@@ -145,9 +149,10 @@ type roleService struct {
 	managed managedresource.StoreInterface
 }
 
-// projectOUValidator checks that the organization unit of a resource scoped to a project belongs to it.
+// projectOUValidator checks the project of a resource scoped to a project, and that its organization unit exists.
 type projectOUValidator interface {
-	ValidateProjectOU(ctx context.Context, projectID, ouID string) *tidcommon.ServiceError
+	ValidateProjectOU(ctx context.Context, projectID, ouID string,
+		resourceType security.ResourceType) *tidcommon.ServiceError
 }
 
 // newRoleService creates a new instance of RoleService with injected dependencies.
@@ -184,6 +189,24 @@ func newRoleService(
 func (rs *roleService) GetRoleList(
 	ctx context.Context, limit, offset int, filters map[string]interface{},
 ) (*RoleList, *tidcommon.ServiceError) {
+	return rs.listRoles(ctx, limit, offset, filters, false, "")
+}
+
+// GetOrganizationRoleList retrieves the roles for the organization view. On a deployment that serves
+// projects, the organization-wide listing leaves out the roles of a project unless includeAll is set.
+func (rs *roleService) GetOrganizationRoleList(
+	ctx context.Context, limit, offset int, filters map[string]interface{}, includeAll bool,
+) (*RoleList, *tidcommon.ServiceError) {
+	return rs.listRoles(ctx, limit, offset, filters, !includeAll && rs.projectValidator != nil,
+		utils.IncludeAllQueryParam(includeAll))
+}
+
+// listRoles lists roles, leaving the roles of a project out of the organization-wide listing when
+// excludeProjects is set. extraQuery is carried into the pagination links.
+func (rs *roleService) listRoles(
+	ctx context.Context, limit, offset int, filters map[string]interface{}, excludeProjects bool,
+	extraQuery string,
+) (*RoleList, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentName))
 
 	if err := validatePaginationParams(limit, offset); err != nil {
@@ -194,6 +217,7 @@ func (rs *roleService) GetRoleList(
 	if err != nil || len(rest) > 0 {
 		return nil, &ErrorInvalidFilter
 	}
+	linkQuery := extraQuery + utils.FilterQueryParam(filters)
 	ouID, visible, svcErr := sysauthz.ResolveListOU(ctx, rs.authzService, rs.logger, security.ActionListRoles, ouID)
 	if svcErr != nil {
 		return nil, svcErr
@@ -202,7 +226,7 @@ func (rs *roleService) GetRoleList(
 		return &RoleList{
 			Roles:      []Role{},
 			StartIndex: offset + 1,
-			Links:      utils.BuildPaginationLinks("/roles", limit, offset, 0, utils.FilterQueryParam(filters)),
+			Links:      utils.BuildPaginationLinks("/roles", limit, offset, 0, linkQuery),
 		}, nil
 	}
 
@@ -216,7 +240,11 @@ func (rs *roleService) GetRoleList(
 			return nil, svcErr
 		}
 	} else {
-		totalCount, err = rs.roleStore.GetRoleListCount(ctx)
+		if excludeProjects {
+			totalCount, err = rs.roleStore.GetRoleListCountOutsideProjects(ctx)
+		} else {
+			totalCount, err = rs.roleStore.GetRoleListCount(ctx)
+		}
 		if err != nil {
 			if errors.Is(err, errResultLimitExceededInCompositeMode) {
 				return nil, &ResultLimitExceededInCompositeMode
@@ -225,7 +253,11 @@ func (rs *roleService) GetRoleList(
 			return nil, &tidcommon.InternalServerError
 		}
 
-		roles, err = rs.roleStore.GetRoleList(ctx, limit, offset)
+		if excludeProjects {
+			roles, err = rs.roleStore.GetRoleListOutsideProjects(ctx, limit, offset)
+		} else {
+			roles, err = rs.roleStore.GetRoleList(ctx, limit, offset)
+		}
 		if err != nil {
 			if errors.Is(err, errResultLimitExceededInCompositeMode) {
 				return nil, &ResultLimitExceededInCompositeMode
@@ -246,7 +278,7 @@ func (rs *roleService) GetRoleList(
 		Roles:        roles,
 		StartIndex:   offset + 1,
 		Count:        len(roles),
-		Links:        utils.BuildPaginationLinks("/roles", limit, offset, totalCount, utils.FilterQueryParam(filters)),
+		Links:        utils.BuildPaginationLinks("/roles", limit, offset, totalCount, linkQuery),
 	}
 
 	return response, nil
@@ -452,7 +484,7 @@ func (rs *roleService) createRole(
 		return nil, svcErr
 	}
 
-	// A project checks that the role's organization unit belongs to it.
+	// A project checks that the role's organization unit exists.
 	if role.ProjectID != "" {
 		if svcErr := rs.validateProjectOU(ctx, role.ProjectID, role.OUID); svcErr != nil {
 			return nil, svcErr
@@ -857,7 +889,7 @@ func (rs *roleService) updateRoleWithPermissions(
 		return nil, svcErr
 	}
 
-	// A project checks that the role's organization unit belongs to it. It is checked only when the update
+	// A project checks that the role's organization unit exists. It is checked only when the update
 	// changes the project or the organization unit, so a role whose project is gone can still be edited.
 	if role.ProjectID != "" && (role.ProjectID != stored.ProjectID || role.OUID != stored.OUID) {
 		if svcErr := rs.validateProjectOU(ctx, role.ProjectID, role.OUID); svcErr != nil {
@@ -2206,9 +2238,10 @@ func translateSharingError(svcErr *tidcommon.ServiceError) *tidcommon.ServiceErr
 	return sharingErrors.Translate(svcErr)
 }
 
-// validateProjectOU checks that a role's organization unit belongs to its project. It returns
-// ErrorInvalidProject when no such project exists, and ErrorOUNotInProject when the organization unit is
-// outside the project.
+// validateProjectOU checks a role's project and that its organization unit exists, which may be any organization
+// unit. It returns ErrorInvalidProject when no such project exists, and ErrorOUNotInProject when the organization
+// unit does not exist.
+// A project that does not manage the type returns the project service's error as it is.
 //
 // A deployment that serves no projects, such as a Data Plane, cannot check the project. It keeps the
 // project ID and organization unit as given so that imported configuration retains them.
@@ -2216,7 +2249,7 @@ func (rs *roleService) validateProjectOU(ctx context.Context, projectID, ouID st
 	if rs.projectValidator == nil {
 		return nil
 	}
-	svcErr := rs.projectValidator.ValidateProjectOU(ctx, projectID, ouID)
+	svcErr := rs.projectValidator.ValidateProjectOU(ctx, projectID, ouID, security.ResourceTypeRole)
 	switch {
 	case svcErr == nil:
 		return nil
@@ -2224,6 +2257,8 @@ func (rs *roleService) validateProjectOU(ctx context.Context, projectID, ouID st
 		return &ErrorInvalidProject
 	case svcErr.Code == projectscope.OUNotInProjectErrorCode:
 		return &ErrorOUNotInProject
+	case svcErr.Code == projectscope.TypeNotManagedErrorCode:
+		return svcErr
 	default:
 		return &tidcommon.InternalServerError
 	}

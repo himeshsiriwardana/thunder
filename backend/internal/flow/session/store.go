@@ -33,14 +33,16 @@ func newStore(dbProvider provider.DBProviderInterface, deploymentID string) *sto
 	}
 }
 
-// Create persists a new session.
-func (st *store) Create(ctx context.Context, s Session) error {
+// Create persists a new session and reports whether it inserted it. The insert does nothing for an SSO session whose
+// flow execution already has one.
+func (st *store) Create(ctx context.Context, s Session) (bool, error) {
 	properties, encodeErr := marshalProperties(s.Properties)
 	if encodeErr != nil {
-		return encodeErr
+		return false, encodeErr
 	}
-	return withRuntimePersistentDBClient(st.dbProvider, func(dbClient provider.DBClientInterface) error {
-		_, err := dbClient.ExecuteContext(ctx, queryCreateSession,
+	inserted := false
+	err := withRuntimePersistentDBClient(st.dbProvider, func(dbClient provider.DBClientInterface) error {
+		rows, err := dbClient.ExecuteContext(ctx, queryCreateSession,
 			s.SessionID, string(s.Type), s.SubjectID, s.FlowID, s.FlowVersion,
 			nullableString(s.FlowExecutionID), nullableString(s.HandleID),
 			s.AuthenticatedAt, s.CreatedAt, s.LastActiveAt,
@@ -50,8 +52,10 @@ func (st *store) Create(ctx context.Context, s Session) error {
 		if err != nil {
 			return fmt.Errorf("failed to create session: %w", err)
 		}
+		inserted = rows > 0
 		return nil
 	})
+	return inserted, err
 }
 
 // GetByHandle fetches a session by its opaque handle ID.
@@ -285,7 +289,8 @@ func (st *store) Record(ctx context.Context, p Participant) (string, error) {
 	return tokenFamilyID, err
 }
 
-// ReplaceTokenFamily moves the participant from currentTokenFamilyID to p.TokenFamilyID.
+// ReplaceTokenFamily moves the participant from currentTokenFamilyID to p.TokenFamilyID, and returns the family it
+// holds, or "" when the participant is gone.
 func (st *store) ReplaceTokenFamily(ctx context.Context, p Participant, currentTokenFamilyID string) (
 	string, error) {
 	var tokenFamilyID string
@@ -294,6 +299,9 @@ func (st *store) ReplaceTokenFamily(ctx context.Context, p Participant, currentT
 			currentTokenFamilyID, p.TokenFamilyID, p.SessionID, p.AppID, p.OUID, st.deploymentID)
 		if err != nil {
 			return fmt.Errorf("failed to replace session participant token family: %w", err)
+		}
+		if len(results) == 0 {
+			return nil
 		}
 		if len(results) != 1 {
 			return fmt.Errorf("unexpected number of results: %d", len(results))
@@ -413,15 +421,39 @@ func (st *store) ListByAppID(ctx context.Context, appID string) ([]Participant, 
 	return result, nil
 }
 
-// DeleteParticipant removes one application's participation in one session under one organization unit.
-func (st *store) DeleteParticipant(ctx context.Context, sessionID, appID, ouID string) error {
-	return withRuntimePersistentDBClient(st.dbProvider, func(dbClient provider.DBClientInterface) error {
-		_, err := dbClient.ExecuteContext(ctx, queryDeleteParticipant, sessionID, appID, ouID, st.deploymentID)
-		if err != nil {
-			return fmt.Errorf("failed to delete session participant: %w", err)
-		}
-		return nil
-	})
+// DeleteParticipant removes one application's participation in one session under one organization unit, and returns
+// the participants it removed.
+func (st *store) DeleteParticipant(ctx context.Context, sessionID, appID, ouID string) ([]Participant, error) {
+	return st.queryParticipants(ctx, "delete session participant", queryDeleteParticipant, sessionID, appID,
+		ouID, st.deploymentID)
+}
+
+// DeleteParticipantByTokenFamily removes the session's participant while it holds the token family, and returns the
+// participants it removed.
+func (st *store) DeleteParticipantByTokenFamily(ctx context.Context, sessionID, tokenFamilyID string) (
+	[]Participant, error) {
+	return st.queryParticipants(ctx, "delete session participant by token family",
+		queryDeleteParticipantByTokenFamily, sessionID, tokenFamilyID, st.deploymentID)
+}
+
+// LockSession locks the session row for the rest of the transaction ctx carries, and returns the session, or nil when
+// it is gone.
+func (st *store) LockSession(ctx context.Context, sessionID string) (*Session, error) {
+	sess, err := st.getSingle(ctx, queryLockSession, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock session: %w", err)
+	}
+	return sess, nil
+}
+
+// LockSessionForDelete locks the session row against every other writer for the rest of the transaction ctx carries,
+// and returns the session, or nil when it is gone.
+func (st *store) LockSessionForDelete(ctx context.Context, sessionID string) (*Session, error) {
+	sess, err := st.getSingle(ctx, queryLockSessionForDelete, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock session for delete: %w", err)
+	}
+	return sess, nil
 }
 
 // ListLiveBySubject returns one page of the subject's live sessions, most recently active first.
@@ -466,31 +498,19 @@ func (st *store) CountLiveByApp(ctx context.Context, appID string, ouID *string,
 	return st.countLive(ctx, queryCountLiveSessionsByApp, now, appID)
 }
 
+// GetParticipantByTokenFamily returns the participant that holds the token family, in a session of any subject,
+// or nil when none does.
+func (st *store) GetParticipantByTokenFamily(ctx context.Context, tokenFamilyID string) (*Participant, error) {
+	return st.queryParticipant(ctx, "get participant by token family", queryGetParticipantByTokenFamily,
+		tokenFamilyID, st.deploymentID)
+}
+
 // GetSubjectParticipantByTokenFamily returns the participant of one of the subject's sessions, SSO or direct,
 // that holds the token family, or nil when none does.
 func (st *store) GetSubjectParticipantByTokenFamily(ctx context.Context, subjectID, tokenFamilyID string) (
 	*Participant, error) {
-	var participant *Participant
-	err := withRuntimePersistentDBClient(st.dbProvider, func(dbClient provider.DBClientInterface) error {
-		rows, err := dbClient.QueryContext(ctx, queryGetSubjectParticipantByTokenFamily, tokenFamilyID, subjectID,
-			st.deploymentID)
-		if err != nil {
-			return fmt.Errorf("failed to get participant by token family: %w", err)
-		}
-		if len(rows) == 0 {
-			return nil
-		}
-		p, buildErr := buildParticipantFromRow(rows[0])
-		if buildErr != nil {
-			return buildErr
-		}
-		participant = &p
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return participant, nil
+	return st.queryParticipant(ctx, "get participant by token family",
+		queryGetSubjectParticipantByTokenFamily, tokenFamilyID, subjectID, st.deploymentID)
 }
 
 // listLive runs a paginated live-session query. keys are its leading arguments: the subject or application
@@ -528,6 +548,42 @@ func (st *store) querySessions(ctx context.Context, what string, query model.DBQ
 		return nil, err
 	}
 	return result, nil
+}
+
+// queryParticipants runs a query that returns whole participant rows and builds a participant from each. what names
+// the query's action in the error of a failed query.
+func (st *store) queryParticipants(ctx context.Context, what string, query model.DBQuery, args ...any) (
+	[]Participant, error) {
+	var result []Participant
+	err := withRuntimePersistentDBClient(st.dbProvider, func(dbClient provider.DBClientInterface) error {
+		rows, err := dbClient.QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("failed to %s: %w", what, err)
+		}
+		for _, row := range rows {
+			p, buildErr := buildParticipantFromRow(row)
+			if buildErr != nil {
+				return buildErr
+			}
+			result = append(result, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// queryParticipant runs a participant query, as queryParticipants does, and returns its first row, or nil when it
+// returns none.
+func (st *store) queryParticipant(ctx context.Context, what string, query model.DBQuery, args ...any) (
+	*Participant, error) {
+	participants, err := st.queryParticipants(ctx, what, query, args...)
+	if err != nil || len(participants) == 0 {
+		return nil, err
+	}
+	return &participants[0], nil
 }
 
 // countLive runs a live-session count query. keys are its leading arguments, as in listLive.

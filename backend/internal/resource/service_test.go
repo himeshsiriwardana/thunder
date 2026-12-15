@@ -5953,7 +5953,8 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_InProject() {
 			if tc.ouID == "" {
 				suite.mockOU.On("GetSystemOUID", mock.Anything).Return(testSystemOUID, nil)
 			}
-			validator.On("ValidateProjectOU", mock.Anything, testProjectID, tc.resolvedOU).Return(nil)
+			validator.On("ValidateProjectOU", mock.Anything, testProjectID, tc.resolvedOU,
+				security.ResourceTypeResourceServer).Return(nil)
 			var stored providers.ResourceServer
 			suite.expectStoredCreate(&stored, tc.resolvedOU)
 
@@ -5984,6 +5985,10 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_ProjectValidatio
 			validateErr: &tidcommon.ServiceError{
 				Type: tidcommon.ClientErrorType, Code: projectscope.OUNotInProjectErrorCode},
 			expectedCode: ErrorOUNotInProject.Code},
+		{name: "TypeNotManaged",
+			validateErr: &tidcommon.ServiceError{
+				Type: tidcommon.ClientErrorType, Code: projectscope.TypeNotManagedErrorCode},
+			expectedCode: projectscope.TypeNotManagedErrorCode},
 		{name: "OtherClientError",
 			validateErr:  &tidcommon.ServiceError{Type: tidcommon.ClientErrorType, Code: "PRJ-1999"},
 			expectedCode: tidcommon.InternalServerError.Code},
@@ -5996,7 +6001,8 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_ProjectValidatio
 		suite.Run(tc.name, func() {
 			suite.SetupTest()
 			service, validator := suite.newProjectAwareService()
-			validator.On("ValidateProjectOU", mock.Anything, testProjectID, "ou-123").Return(tc.validateErr)
+			validator.On("ValidateProjectOU", mock.Anything, testProjectID, "ou-123",
+				security.ResourceTypeResourceServer).Return(tc.validateErr)
 
 			result, err := service.CreateResourceServer(context.Background(), providers.ResourceServer{
 				Name: "test-rs", Identifier: "test-identifier", OUID: "ou-123", ProjectID: testProjectID,
@@ -6049,7 +6055,8 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ProjectChanges()
 			suite.SetupTest()
 			service, validator := suite.newProjectAwareService()
 			if tc.checksProject {
-				validator.On("ValidateProjectOU", mock.Anything, tc.expectedProjectID, testSystemOUID).Return(nil)
+				validator.On("ValidateProjectOU", mock.Anything, tc.expectedProjectID, testSystemOUID,
+					security.ResourceTypeResourceServer).Return(nil)
 				suite.mockSharing.On("ListPolicies", mock.Anything, ResourceServerSharingType, "rs-123").
 					Return([]sharing.Policy{}, nil).Once()
 			}
@@ -6074,7 +6081,8 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ProjectChanges()
 			suite.Equal(tc.expectedProjectID, result.ProjectID)
 			suite.Equal(testSystemOUID, result.OUID, "an update that names no organization unit keeps it")
 			if !tc.checksProject {
-				validator.AssertNotCalled(suite.T(), "ValidateProjectOU", mock.Anything, mock.Anything, mock.Anything)
+				validator.AssertNotCalled(suite.T(), "ValidateProjectOU",
+					mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 			}
 		})
 	}
@@ -6102,7 +6110,8 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ProjectGone() {
 	suite.Require().NotNil(result)
 	suite.Equal("renamed-rs", result.Name)
 	suite.Equal("deleted-project", result.ProjectID)
-	validator.AssertNotCalled(suite.T(), "ValidateProjectOU", mock.Anything, mock.Anything, mock.Anything)
+	validator.AssertNotCalled(suite.T(), "ValidateProjectOU",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }
 
 func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ProjectRejectsOUOutsideIt() {
@@ -6118,7 +6127,8 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ProjectRejectsOU
 		suite.Run(tc.name, func() {
 			suite.SetupTest()
 			service, validator := suite.newProjectAwareService()
-			validator.On("ValidateProjectOU", mock.Anything, testProjectID, "ou-other").
+			validator.On("ValidateProjectOU", mock.Anything, testProjectID, "ou-other",
+				security.ResourceTypeResourceServer).
 				Return(&tidcommon.ServiceError{
 					Type: tidcommon.ClientErrorType, Code: projectscope.OUNotInProjectErrorCode})
 			suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(providers.ResourceServer{
@@ -6142,7 +6152,7 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ProjectRejectsOU
 
 func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_InvalidRequestedProject() {
 	service, validator := suite.newProjectAwareService()
-	validator.On("ValidateProjectOU", mock.Anything, "missing", testSystemOUID).
+	validator.On("ValidateProjectOU", mock.Anything, "missing", testSystemOUID, security.ResourceTypeResourceServer).
 		Return(&tidcommon.ServiceError{Type: tidcommon.ClientErrorType, Code: projectscope.ProjectNotFoundErrorCode})
 	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(providers.ResourceServer{
 		ID: "rs-123", Name: "my-rs", Identifier: "test-identifier", OUID: testSystemOUID,
@@ -6196,6 +6206,113 @@ func (suite *ResourceServiceTestSuite) TestGetResourceServerListByProject_Narrow
 	for _, link := range result.Links {
 		suite.Contains(link.Href, "&projectId="+testProjectID)
 		suite.Contains(link.Href, "&filter=ouId+eq+%22ou-1%22")
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestGetOrganizationResourceServerList_ExcludesProjects() {
+	service, _ := suite.newProjectAwareService()
+	resourceServers := []providers.ResourceServer{{ID: "rs-1", OUID: testSystemOUID}}
+	suite.mockStore.On("GetResourceServerListCountOutsideProjects", mock.Anything).Return(3, nil)
+	suite.mockStore.On("GetResourceServerListOutsideProjects", mock.Anything, 1, 1).Return(resourceServers, nil)
+
+	result, err := service.GetOrganizationResourceServerList(context.Background(), 1, 1, false)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(3, result.TotalResults)
+	suite.Equal(resourceServers, result.ResourceServers)
+	suite.NotEmpty(result.Links)
+	for _, link := range result.Links {
+		suite.NotContains(link.Href, "includeAll")
+	}
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerListCount", mock.Anything)
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerList", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetOrganizationResourceServerList_IncludeAll() {
+	service, _ := suite.newProjectAwareService()
+	resourceServers := []providers.ResourceServer{
+		{ID: "rs-1", OUID: testSystemOUID},
+		{ID: "rs-2", OUID: testSystemOUID, ProjectID: testProjectID},
+	}
+	suite.mockStore.On("GetResourceServerListCount", mock.Anything).Return(5, nil)
+	suite.mockStore.On("GetResourceServerList", mock.Anything, 2, 2).Return(resourceServers, nil)
+
+	result, err := service.GetOrganizationResourceServerList(context.Background(), 2, 2, true)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(5, result.TotalResults)
+	suite.Equal(resourceServers, result.ResourceServers)
+	suite.NotEmpty(result.Links)
+	for _, link := range result.Links {
+		suite.Contains(link.Href, "&includeAll=true")
+	}
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerListCountOutsideProjects", mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetOrganizationResourceServerList_NoProjectValidatorListsAll() {
+	resourceServers := []providers.ResourceServer{{ID: "rs-2", ProjectID: testProjectID}}
+	suite.mockStore.On("GetResourceServerListCount", mock.Anything).Return(3, nil)
+	suite.mockStore.On("GetResourceServerList", mock.Anything, 1, 0).Return(resourceServers, nil)
+
+	result, err := suite.service.GetOrganizationResourceServerList(context.Background(), 1, 0, false)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(3, result.TotalResults)
+	suite.Equal(resourceServers, result.ResourceServers)
+	for _, link := range result.Links {
+		suite.NotContains(link.Href, "includeAll")
+	}
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerListCountOutsideProjects", mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceServerList_ProjectAwareListsAll() {
+	service, _ := suite.newProjectAwareService()
+	suite.mockStore.On("GetResourceServerListCount", mock.Anything).Return(1, nil)
+	suite.mockStore.On("GetResourceServerList", mock.Anything, 10, 0).
+		Return([]providers.ResourceServer{{ID: "rs-1", ProjectID: testProjectID}}, nil)
+
+	result, err := service.GetResourceServerList(context.Background(), 10, 0)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(1, result.TotalResults)
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerListCountOutsideProjects", mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetOrganizationResourceServerList_StoreErrors() {
+	testCases := []struct {
+		name     string
+		countErr error
+		listErr  error
+		wantCode string
+	}{
+		{name: "CountError", countErr: errors.New("db error"), wantCode: tidcommon.InternalServerError.Code},
+		{name: "CountLimitExceeded", countErr: errResultLimitExceededInCompositeMode,
+			wantCode: ErrResultLimitExceededInCompositeMode.Code},
+		{name: "ListError", listErr: errors.New("db error"), wantCode: tidcommon.InternalServerError.Code},
+		{name: "ListLimitExceeded", listErr: errResultLimitExceededInCompositeMode,
+			wantCode: ErrResultLimitExceededInCompositeMode.Code},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			service, _ := suite.newProjectAwareService()
+			suite.mockStore.On("GetResourceServerListCountOutsideProjects", mock.Anything).Return(1, tc.countErr)
+			if tc.countErr == nil {
+				suite.mockStore.On("GetResourceServerListOutsideProjects", mock.Anything, 10, 0).
+					Return(nil, tc.listErr)
+			}
+
+			result, err := service.GetOrganizationResourceServerList(context.Background(), 10, 0, false)
+
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(tc.wantCode, err.Code)
+		})
 	}
 }
 

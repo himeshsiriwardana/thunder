@@ -226,7 +226,7 @@ export default function DashboardLayout({collapseSidebar = false}: DashboardLayo
           {
             id: 'authorization-detail-types',
             resource: 'authzdetail',
-            text: t('navigation:pages.authorizationDetailTypes', 'Intents'),
+            text: t('navigation:pages.authorizationDetailTypes', 'Authorization intents'),
             icon: <ListChecks />,
             path: RouteConfig.authorizationDetailTypes.list(),
           },
@@ -458,8 +458,7 @@ export default function DashboardLayout({collapseSidebar = false}: DashboardLayo
                 alt={{light: 'Logo (Light)', dark: 'Logo (Dark)'}}
                 height={27}
                 width="auto"
-                alignItems="center"
-                marginBottom="3px"
+                sx={{alignItems: 'center', marginBottom: '3px'}}
               />
             </Header.BrandLogo>
             <Header.BrandTitle>Console</Header.BrandTitle>

@@ -194,18 +194,19 @@ func (e *sessionExecutor) saveCheckpoint(ctx *providers.NodeContext, execResp *p
 
 	ssoIn := session.SSOInputsFrom(ctx.Context)
 	result, err := e.sso.SaveCheckpoint(ctx.Context, session.SaveCheckpointInput{
-		SubjectID:      entityRef.EntityID,
-		FlowID:         ssoIn.FlowID,
-		FlowVersion:    ssoIn.FlowVersion,
-		ExecutionID:    ctx.ExecutionID,
-		HandleHint:     ctx.RuntimeData[common.RuntimeKeySSOSessionHandle],
-		Checkpoint:     checkpoint,
-		AuthUser:       authUserJSON,
-		RuntimeData:    sanitizeSnapshotRuntimeData(ctx.RuntimeData),
-		CompletedSteps: buildCompletedSteps(ctx.ExecutionHistory),
-		AppID:          ctx.Application.ID,
-		TokenFamilyID:  tokenFamilyID,
-		ClientInfo:     sessionClientInfo(ctx),
+		SubjectID:       entityRef.EntityID,
+		SubjectCategory: providers.EntityCategory(entityRef.EntityCategory),
+		FlowID:          ssoIn.FlowID,
+		FlowVersion:     ssoIn.FlowVersion,
+		ExecutionID:     ctx.ExecutionID,
+		HandleHint:      ctx.RuntimeData[common.RuntimeKeySSOSessionHandle],
+		Checkpoint:      checkpoint,
+		AuthUser:        authUserJSON,
+		RuntimeData:     sanitizeSnapshotRuntimeData(ctx.RuntimeData),
+		CompletedSteps:  buildCompletedSteps(ctx.ExecutionHistory),
+		AppID:           ctx.Application.ID,
+		TokenFamilyID:   tokenFamilyID,
+		ClientInfo:      sessionClientInfo(ctx),
 	})
 	if err != nil {
 		return err
@@ -216,6 +217,12 @@ func (e *sessionExecutor) saveCheckpoint(ctx *providers.NodeContext, execResp *p
 	// what clears it, because the engine merges RuntimeData by overwriting.
 	if result.Skipped {
 		execResp.RuntimeData[common.RuntimeKeySSOSessionID] = ""
+		return nil
+	}
+	// The session ended before this join: drop its id and the family carried from it, which its end may have revoked.
+	if result.Ended {
+		execResp.RuntimeData[common.RuntimeKeySSOSessionID] = ""
+		execResp.RuntimeData[common.RuntimeKeyTokenFamilyID] = tokenFamilyID
 		return nil
 	}
 
@@ -408,6 +415,8 @@ var requestScopedSnapshotDenyList = map[string]struct{}{
 	common.RuntimeKeyRequiredLocales:               {},
 	common.RuntimeKeyClientID:                      {},
 	common.RuntimeKeyAuthorizationRequestID:        {},
+	// The user the request names is the request's, not the session's.
+	common.RuntimeKeyRequestedSubjectID: {},
 	// The client and redirect hosts name the establishing client; a replayed copy would show them for
 	// another client at its consent.
 	common.RuntimeKeyClientIDHost:    {},

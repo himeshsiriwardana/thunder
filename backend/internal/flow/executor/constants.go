@@ -92,6 +92,8 @@ const (
 	ExecutorModeRoleUnshare          = executormeta.ExecutorModeRoleUnshare
 	ExecutorModeMandateRemoval       = executormeta.ExecutorModeMandateRemoval
 
+	ExecutorModeResourceServerUnshare = executormeta.ExecutorModeResourceServerUnshare
+
 	ExecutorModeUnlock    = executormeta.ExecutorModeUnlock
 	ExecutorModeSuspend   = executormeta.ExecutorModeSuspend
 	ExecutorModeUnsuspend = executormeta.ExecutorModeUnsuspend
@@ -242,6 +244,7 @@ const (
 	propertyKeyDynamicInputsIncludeOptionalCredentials = "includeOptionalCredentials"
 	propertyKeyMaxDynamicInputsPerPrompt               = "maxPerPrompt"
 	propertyKeyInviteBaseURL                           = "inviteBaseURL"
+	propertyKeyExposeInviteLink                        = "exposeInviteLink"
 	propertyKeyPresentationDefinitionID                = "presentation_definition_id"
 	propertyKeyCallbackType                            = "callbackType"
 	propertyKeyLoginHintAttribute                      = "loginHintAttribute"

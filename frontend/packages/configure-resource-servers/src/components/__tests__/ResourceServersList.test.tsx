@@ -11,7 +11,12 @@ import ResourceServersList from '../ResourceServersList';
 vi.mock('@thunderid/react', {spy: true});
 
 // eslint-disable-next-line @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access -- vi.mock({spy:true}) type inference doesn't resolve for this package's conditional exports
-vi.mocked(thunderIdReactModule.useThunderID).mockImplementation(() => ({http: {request: vi.fn()}}) as never);
+vi.mocked(thunderIdReactModule.useThunderID).mockImplementation(
+  () =>
+    ({
+      http: {request: vi.fn()},
+    }) as never,
+);
 
 const mockUseProjectScope = vi.fn<() => {projectId?: string}>(() => ({}));
 
@@ -20,10 +25,14 @@ vi.mock('@thunderid/contexts', async (importOriginal) => {
   return {
     ...actual,
     useConfig: () => ({getServerUrl: () => 'http://localhost:8090'}),
-    useProjectScope: () => mockUseProjectScope(),
     useToast: () => ({showToast: vi.fn()}),
   };
 });
+
+vi.mock('@thunderid/configure-projects', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@thunderid/configure-projects')>()),
+  useProjectScope: () => mockUseProjectScope(),
+}));
 
 vi.mock('@thunderid/logger/react', () => ({
   useLogger: () => ({error: vi.fn(), info: vi.fn(), debug: vi.fn()}),
